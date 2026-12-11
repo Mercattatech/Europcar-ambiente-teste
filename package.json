@@ -10,6 +10,7 @@
     "lint": "next lint",
     "test:payment": "node --no-warnings --test tests/paymentSplit.test.mjs",
     "test:packages": "node --no-warnings --test tests/protectionPackages.test.mjs",
+    "test:tariff": "node --no-warnings --test tests/tariffComparison.test.mjs",
     "postinstall": "prisma generate",
     "db:push": "prisma db push",
     "db:migrate": "prisma migrate deploy",
