@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import LoginModal from "@/components/auth/LoginModal";
 import { calculateRentalDays, formatRentalDays } from "@/lib/europcar/rentalDuration";
 import { isZeroExcessBooking } from "@/lib/europcar/protectionSummary";
+import { buildCheckoutTariffSwitch, computeCheckoutSavings } from "@/lib/europcar/tariffComparison";
 import PaymentSplitBlocks from "@/components/checkout/PaymentSplitBlocks";
 import { useEtoPaymentSplit } from "./usePaymentSplit";
 
@@ -715,8 +716,12 @@ export default function CheckoutPage() {
     </div>
   );
 
-  // --- Extract values from XRS car object ---
-  const car = booking.car || {};
+  // --- Extract values from XRS car object (with optional ETO -> POA switch in checkout) ---
+  const originalTariffType: string = booking?.tariffType || 'POA';
+  const tariffSwitch = buildCheckoutTariffSwitch(booking, paymentMethod);
+  const car = tariffSwitch.effectiveCar || {};
+  const activeTariffType = tariffSwitch.effectiveTariffType;
+  const activeBooking = tariffSwitch.effectiveBooking;
   const carCode = car.carCategoryCode || "";
   const carName = car.carCategorySample || carCategoryOverrides[carCode] || car.carCategoryName || car.name || "Veículo não identificado";
   const carCategoryDesc = car.carCategoryName || "";
@@ -741,7 +746,7 @@ export default function CheckoutPage() {
   const formatDate = (d: string) => d?.length === 8 ? `${d.slice(6, 8)}/${d.slice(4, 6)}/${d.slice(0, 4)}` : d;
 
   // --- Calculate prices ---
-  const contractID = booking?.contractID || "";
+  const contractID = tariffSwitch.effectiveContractID;
   const bookingCurrency = car.bookingCurrencyOfTotalRateEstimate || "";
 
   // ✅ Preço do carro JÁ É o preço contratado (veio de getMultipleRates com contractID)
@@ -781,8 +786,8 @@ export default function CheckoutPage() {
   };
 
   // Itens mandatórios de equipamento para POA
-  const mandatoryEquipList: any[] = booking?.mandatoryEquipment?.length
-    ? booking.mandatoryEquipment
+  const mandatoryEquipList: any[] = activeBooking?.mandatoryEquipment?.length
+    ? activeBooking.mandatoryEquipment
     : (car?.mandatoryEquipmentList || []);
   const mandatoryEquipBRL = mandatoryEquipList.reduce((s: number, m: any) => s + (parseFloat(m.priceBRL) || 0), 0);
   const mandatoryEquipLocal = mandatoryEquipList.reduce((s: number, m: any) => s + (parseFloat(m.priceLocal) || 0), 0);
@@ -848,7 +853,7 @@ export default function CheckoutPage() {
   const legacyBaseAmountBRL = Math.max(0, (totalBRL > 0 ? totalBRL : totalRateXRS) - airportSurchargeBRL);
   const baseAmountBRL = paymentSplit ? (paymentSplit.online?.subtotalBRL ?? 0) : legacyBaseAmountBRL;
   const amountInCents = Math.round(baseAmountBRL * 100);
-  const splitLoading = tariffType === 'ETO' && (splitStatus === 'loading' || splitStatus === 'idle');
+  const splitLoading = activeTariffType === 'ETO' && (splitStatus === 'loading' || splitStatus === 'idle');
   // ETO sem nenhuma linha com ba: não há o que cobrar on-line — não é possível pagar esta tarifa no site.
   const etoNothingOnline = !!paymentSplit && !paymentSplit.online && paymentMethod !== 'BALCAO';
   // Nomes PT-BR dos opcionais escolhidos (para itens que o mapa do XRS não traduz)
@@ -856,6 +861,7 @@ export default function CheckoutPage() {
   for (const ins of booking?.xrsInsurances || []) if (ins?.code && ins?.name) splitNameOverrides[String(ins.code).toUpperCase()] = ins.name;
   for (const eq of booking?.xrsEquipment || []) if (eq?.code && eq?.name) splitNameOverrides[String(eq.code).toUpperCase()] = eq.name;
   const rememberSplitForConfirmation = (res: string, serverSplit?: any) => {
+    if (paymentMethod === 'BALCAO') return;
     const s = serverSplit || paymentSplit;
     if (!res || !s) return;
     try { sessionStorage.setItem(`europcar_payment_split_${res}`, JSON.stringify(s)); } catch { }
@@ -877,6 +883,13 @@ export default function CheckoutPage() {
   }, 0);
   // Full amount for BALCÃO confirmation page and EUR display (all paid at counter)
   const balcaoFullAmountCents = Math.round(((totalBRL > 0 ? totalBRL : totalRateXRS) + _extrasSumBRL + _equipSumBRL + _insSumBRL) * 100);
+  const checkoutSavings = computeCheckoutSavings({
+    poaOffer: booking?.poaOffer,
+    etoOffer: booking?.etoOffer,
+    fallbackEtoBaseBRL: parseFloat(booking?.car?.totalRateEstimateInBookingCurrency || '0') || 0,
+    extrasBRL: _extrasSumBRL,
+    equipBRL: _equipSumBRL,
+  });
 
 
   // Fidelidade e voo são opcionais: só envia o que foi realmente preenchido
@@ -903,7 +916,7 @@ export default function CheckoutPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          bookingData: booking,
+          bookingData: activeBooking,
           paymentLinkToken: paymentLinkToken || undefined,
           customerData: { nome, sobrenome, email, telefone, cpf, ...buildOptionalTravelData(),
             ...(pidAcknowledged ? { pidAcknowledged: true, pidAcknowledgedAt: new Date().toISOString() } : {}),
@@ -927,7 +940,7 @@ export default function CheckoutPage() {
           xrsInsurances: booking?.xrsInsurances || [],
           voucherData: undefined,
           // Cupom de desconto
-          ...(couponResult ? {
+          ...(couponResult && paymentMethod !== 'BALCAO' ? {
             couponData: {
               code: couponCode,
               discountLabel: couponResult.discountLabel,
@@ -1812,9 +1825,57 @@ export default function CheckoutPage() {
             {/* Pagamento */}
             <div className="bg-white rounded-lg border border-gray-200 p-5 md:p-8 shadow-sm">
               <h2 className="text-xl font-black text-gray-900 mb-6">2. Forma de Pagamento</h2>
+
+              {/* Banner de economia (quando há tarifa POA comparativa para tarifa ETO) */}
+              {originalTariffType === 'ETO' && tariffSwitch.hasPoaOption && checkoutSavings.hasSavings && (
+                paymentMethod !== 'BALCAO' ? (
+                  <div
+                    data-testid="checkout-savings-banner"
+                    className="mb-5 rounded-xl border-2 border-[#008d36]/40 bg-gradient-to-r from-emerald-50 to-green-50 p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-sm md:text-base font-black text-[#006b29]">
+                        🎉 Você está economizando {fmtBRL(checkoutSavings.savingsBRL)}
+                        {checkoutSavings.savingsPct > 0 ? ` (${checkoutSavings.savingsPct}%)` : ''} pagando online!
+                      </p>
+                      <span className="bg-[#008d36] text-white text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase">
+                        Oferta Online
+                      </span>
+                    </div>
+                    <p className="text-xs text-gray-700 mt-1">
+                      Pagar no balcão:{' '}
+                      <span className="line-through text-gray-400 font-semibold">{fmtBRL(checkoutSavings.poaBaseBRL)}</span>{' '}
+                      → Pagar online: <strong className="text-[#008d36]">{fmtBRL(checkoutSavings.etoBaseBRL)}</strong>
+                      <span className="text-gray-500 ml-1">(base do veículo)</span>
+                    </p>
+                    {isZeroExcessBooking(booking) && (
+                      <p className="text-[11px] font-bold text-[#008d36] mt-1">
+                        ✓ Com Proteção Premium (Franquia Zero) exclusiva para pagamento online
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div
+                    data-testid="checkout-balcao-savings-warning"
+                    className="mb-5 rounded-xl border-2 border-amber-300 bg-amber-50 p-4"
+                  >
+                    <p className="text-sm font-black text-amber-950">
+                      No balcão você paga {fmtBRL(checkoutSavings.savingsBRL)} a mais do que pagando online.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMethod('CREDIT')}
+                      className="mt-2.5 inline-flex items-center gap-1.5 bg-[#008d36] hover:bg-[#007530] text-white font-black text-xs px-4 py-2 rounded-lg transition-colors"
+                    >
+                      💳 Mudar para Pagar Online e economizar {fmtBRL(checkoutSavings.savingsBRL)}
+                    </button>
+                  </div>
+                )
+              )}
+
               <div className="space-y-4">
-                {/* Balcão — only for POA tariff */}
-                {tariffType !== 'ETO' && (
+                {/* Balcão — fluxo POA puro */}
+                {originalTariffType !== 'ETO' && (
                   <label
                     onClick={() => {
                       const isBrazilStation = !booking?.stationCountry || booking.stationCountry === 'BR' || (booking?.pickupStation && booking.pickupStation.toUpperCase().startsWith('BR'));
@@ -1832,19 +1893,22 @@ export default function CheckoutPage() {
                   </label>
                 )}
 
-                {/* Tariff type indicator */}
-
-                {/* PIX e Cartão de Crédito — somente quando for ETO (Pagar Agora) */}
-                {tariffType === 'ETO' && (
+                {/* PIX e Cartão de Crédito — quando for ETO (Pagar Agora) */}
+                {originalTariffType === 'ETO' && (
                   <>
                 <label className={`block border-2 rounded-lg p-5 cursor-pointer flex items-center gap-4 transition-colors ${paymentMethod === "PIX" ? "border-[#008d36] bg-green-50" : "border-gray-200 hover:border-gray-300"}`}>
                   <input type="radio" checked={paymentMethod === "PIX"} onChange={() => setPaymentMethod("PIX")} className="w-5 h-5 accent-[#008d36]" />
-                  <div>
-                    <span className="font-bold text-gray-900 flex items-center gap-2">
+                  <div className="flex-1 min-w-0">
+                    <span className="font-bold text-gray-900 flex flex-wrap items-center gap-2">
                       Pagar Online via PIX
                       <span className="bg-[#1b75bb] text-white text-[10px] px-2 py-0.5 rounded font-bold">RÁPIDO</span>
+                      {checkoutSavings.hasSavings && (
+                        <span className="bg-emerald-100 text-[#006b29] text-[10px] px-2 py-0.5 rounded-full font-black">
+                          Economize {fmtBRL(checkoutSavings.savingsBRL)}
+                        </span>
+                      )}
                     </span>
-                    <span className="text-xs text-gray-500">Aprovação imediata.</span>
+                    <span className="text-xs text-gray-500 block mt-0.5">Aprovação imediata · ✓ Cancelamento Grátis · IOF Zero</span>
                   </div>
                 </label>
 
@@ -1852,9 +1916,16 @@ export default function CheckoutPage() {
                 <div className={`border-2 rounded-lg overflow-hidden transition-colors ${paymentMethod === "CREDIT" ? "border-[#008d36]" : "border-gray-200"}`}>
                   <label className={`block p-5 cursor-pointer flex items-center gap-4 ${paymentMethod === "CREDIT" ? "bg-green-50 border-b border-[#008d36]" : "hover:bg-gray-50"}`}>
                     <input type="radio" checked={paymentMethod === "CREDIT"} onChange={() => setPaymentMethod("CREDIT")} className="w-5 h-5 accent-[#008d36]" />
-                    <div>
-                      <span className="font-bold text-gray-900 block">Pagar Online com Cartão de Crédito</span>
-                      <span className="text-xs text-gray-500">100% seguro via Cielo.</span>
+                    <div className="flex-1 min-w-0">
+                      <span className="font-bold text-gray-900 flex flex-wrap items-center gap-2">
+                        Pagar Online com Cartão de Crédito
+                        {checkoutSavings.hasSavings && (
+                          <span className="bg-emerald-100 text-[#006b29] text-[10px] px-2 py-0.5 rounded-full font-black">
+                            Economize {fmtBRL(checkoutSavings.savingsBRL)}
+                          </span>
+                        )}
+                      </span>
+                      <span className="text-xs text-gray-500 block mt-0.5">100% seguro via Cielo · ✓ Cancelamento Grátis · IOF Zero</span>
                     </div>
                   </label>
                   {paymentMethod === "CREDIT" && (
@@ -1961,6 +2032,44 @@ export default function CheckoutPage() {
                     </div>
                   )}
                 </div>
+
+                {/* Opção Pagar no balcão (POA) disponível mesmo quando veio pelo card promocional */}
+                {tariffSwitch.hasPoaOption && (
+                  <label
+                    data-testid="checkout-payment-balcao"
+                    className={`block border-2 rounded-lg p-5 cursor-pointer flex items-start gap-4 transition-colors ${paymentMethod === "BALCAO" ? "border-amber-500 bg-amber-50/70" : "border-gray-200 hover:border-gray-300"}`}
+                  >
+                    <input
+                      type="radio"
+                      checked={paymentMethod === "BALCAO"}
+                      onChange={() => setPaymentMethod("BALCAO")}
+                      className="w-5 h-5 mt-0.5 accent-[#008d36]"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-gray-900">Pagar no balcão da loja</span>
+                        {checkoutSavings.poaFullBRL > 0 && (
+                          <span className="text-sm font-black text-gray-900">
+                            Total no balcão: {fmtBRL(checkoutSavings.poaFullBRL)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 mt-1">
+                        <span className="text-xs text-gray-500">Pague apenas na retirada do veículo (contrato balcão).</span>
+                        {checkoutSavings.hasSavings && (
+                          <span className="bg-amber-100 text-amber-900 text-[10px] font-black px-2 py-0.5 rounded-full">
+                            + {fmtBRL(checkoutSavings.savingsBRL)} mais caro que online
+                          </span>
+                        )}
+                      </div>
+                      {isZeroExcessBooking(booking) && (
+                        <p className="text-[11px] font-semibold text-amber-800 mt-1.5">
+                          ⚠️ A Proteção Premium (Franquia Zero) é exclusiva do pagamento antecipado e será removida no balcão.
+                        </p>
+                      )}
+                    </div>
+                  </label>
+                )}
                   </>
                 )}
               </div>
@@ -2068,7 +2177,7 @@ export default function CheckoutPage() {
               )}
             </div>
 
-            {canShareLink && (
+            {canShareLink && !tariffSwitch.isSwitchedToPoa && (
               <div className="rounded-lg border-2 border-dashed border-[#008d36] bg-green-50 p-4 space-y-3">
                 {isSellerSession ? (
                   <>
@@ -2095,7 +2204,7 @@ export default function CheckoutPage() {
                   Nesta tarifa todos os valores são cobrados no balcão, na retirada (veja o resumo ao lado). Não há valor a pagar on-line — volte e escolha a tarifa de pagamento na retirada.
                 </p>
               )}
-              <button id="checkout-submit" disabled={loading || splitLoading || etoNothingOnline || !acceptTermsReserva || !acceptTermsPais || (couponResult && !acceptCouponTerms)} type="submit" className="w-full md:w-auto bg-[#008d36] hover:bg-[#007a2d] text-white font-black py-4 md:py-5 px-8 md:px-10 rounded-lg shadow-lg uppercase tracking-wide text-base md:text-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors touch-target">
+              <button id="checkout-submit" disabled={loading || splitLoading || etoNothingOnline || !acceptTermsReserva || !acceptTermsPais || (couponResult && paymentMethod !== 'BALCAO' && !acceptCouponTerms)} type="submit" className="w-full md:w-auto bg-[#008d36] hover:bg-[#007a2d] text-white font-black py-4 md:py-5 px-8 md:px-10 rounded-lg shadow-lg uppercase tracking-wide text-base md:text-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors touch-target">
                 {loading ? "Processando..." : splitLoading ? "Calculando valores..." : "Finalizar e Reservar Agora"}
               </button>
             </div>
@@ -2209,7 +2318,7 @@ export default function CheckoutPage() {
                     <span>Quilometragem {car?.mileageType === 'Livre' ? 'Ilimitada' : 'Limitada'}</span>
                     <span className="text-gray-400">Incluída</span>
                   </div>
-                  {isZeroExcessBooking(booking) && (
+                  {isZeroExcessBooking(activeBooking) && (
                     <div className="flex justify-between font-bold text-[#008d36]">
                       <span>🛡️ Proteção Premium (Franquia Zero)</span>
                       <span>Incluída</span>
@@ -2221,7 +2330,7 @@ export default function CheckoutPage() {
                     const isAirport = d.includes('aeroporto') || d.includes('airport') ||
                       d.includes('ferroviária') || d.includes('railway') ||
                       d === 'sobretaxa de aeroporto/estação ferroviária';
-                    const isZero = isZeroExcessBooking(booking);
+                    const isZero = isZeroExcessBooking(activeBooking);
                     const isBasic = i.code === 'CDW' || i.code === 'THW' || i.code === 'LDW' || d.includes('colis') || d.includes('roubo') || d.includes('dano');
                     if (isZero && isBasic) return false;
                     return (paymentMethod === 'BALCAO' || !isAirport) && (i.type === 'M' || i.type === 'I' || i.includedInTotal === 'Y');
@@ -2331,15 +2440,29 @@ export default function CheckoutPage() {
                 const totalGeralLocal = hasLocal ? totalGeralBRL / exchangeRate : 0;
 
                 // Regra on-line (payer ba) × balcão — ETO com cotação recalculada
-                if (paymentSplit) {
+                if (paymentSplit && !isBalcaoOnly) {
                   return (
-                    <PaymentSplitBlocks
-                      split={paymentSplit}
-                      nameOverrides={splitNameOverrides}
-                      onlineTitle={paymentMethod === 'PIX' ? 'Pagar on-line (PIX)' : 'Pagar on-line'}
-                      installments={paymentMethod === 'CREDIT' ? ccInstallments : 1}
-                      isZeroExcess={isZeroExcessBooking(booking)}
-                    />
+                    <div className="space-y-3">
+                      {tariffSwitch.hasPoaOption && checkoutSavings.hasSavings && (
+                        <div
+                          data-testid="summary-savings-badge"
+                          className="bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <span className="font-bold text-[#006b29]">🎉 Economia pagando online:</span>
+                          <span className="font-black text-[#008d36] whitespace-nowrap">
+                            {fmtBRL(checkoutSavings.savingsBRL)}
+                            {checkoutSavings.savingsPct > 0 ? ` (${checkoutSavings.savingsPct}%)` : ''}
+                          </span>
+                        </div>
+                      )}
+                      <PaymentSplitBlocks
+                        split={paymentSplit}
+                        nameOverrides={splitNameOverrides}
+                        onlineTitle={paymentMethod === 'PIX' ? 'Pagar on-line (PIX)' : 'Pagar on-line'}
+                        installments={paymentMethod === 'CREDIT' ? ccInstallments : 1}
+                        isZeroExcess={isZeroExcessBooking(activeBooking)}
+                      />
+                    </div>
                   );
                 }
                 if (splitLoading) {
@@ -2351,7 +2474,7 @@ export default function CheckoutPage() {
                   );
                 }
 
-                const isZeroExcess = isZeroExcessBooking(booking);
+                const isZeroExcess = isZeroExcessBooking(activeBooking);
 
                 // Determinar o nome da proteção e valor da franquia para o resumo Pagar Online
                 let protectionTitle = "Proteção Básica";
