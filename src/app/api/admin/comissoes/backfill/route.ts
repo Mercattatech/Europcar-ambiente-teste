@@ -3,6 +3,7 @@ import prisma from '@/lib/prisma';
 import { checkAdmin } from '@/lib/checkAdmin';
 import { readBooking } from '@/lib/europcar/xrsClient';
 import { buildBackfillSnapshot, isEtoContract } from '@/lib/commissions/pricingSnapshot';
+import { invalidateAllComissoesCaches } from '@/lib/commissions/commissionsCache';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
@@ -88,6 +89,9 @@ export async function POST(request: Request) {
          results.push({ resNumber: r.resNumber as string, ...outcome });
       }
 
+      if (results.some(x => x.ok)) {
+         invalidateAllComissoesCaches();
+      }
       return NextResponse.json({
          processed: results.length,
          updated: results.filter(x => x.ok).length,

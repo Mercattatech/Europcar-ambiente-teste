@@ -1,12 +1,16 @@
 import { NextResponse } from 'next/server';
+import { Prisma } from '@prisma/client';
 import prisma from '@/lib/prisma';
 import { checkAdmin } from '@/lib/checkAdmin';
 import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
+import { getCachedXrsRows, setCachedXrsRows } from '@/lib/commissions/commissionsCache';
+import { getLiveExchangeRates, resolveLiveRateToBrl } from '@/lib/commissions/liveExchangeRates';
 import {
   computeDisplayMetricsFromDb,
   computeEuropcarPoaCommissionFromChargeLines,
   computeNoMarkupItemsBrlFromChargeLines,
   computeRealMarkupAudit,
+  convertLocalOrBrl,
   EUROPCAR_POA_COMMISSION_RATE,
   round2,
   type XrsQuoteBreakdown,
@@ -107,11 +111,15 @@ interface ProjectedRow {
   splitNetTotalBrl: any;
   splitOnlineNetBrl: any;
   splitCounterNetBrl: any;
+  splitOnlineNetLocal: any;
+  splitCounterNetLocal: any;
   carTotalRateBrl: any;
   carTotalRateLocal: any;
   carCurrency: string | null;
   carExchangeRate: any;
   xrsSource: string | null;
+  onlineDueLocal: any;
+  counterDueLocal: any;
   onlineDueBrl: any;
   counterDueBrl: any;
   quoteRaw: any;
@@ -119,9 +127,29 @@ interface ProjectedRow {
   optionalInsurances: any;
 }
 
-async function fetchProjectedRows(): Promise<ProjectedRow[]> {
+async function fetchProjectedRows(
+  startDate: string,
+  endDate: string,
+  dateField: 'createdAt' | 'pickupDate'
+): Promise<ProjectedRow[]> {
+  const canFilterSqlDate = dateField === 'createdAt' && Boolean(startDate || endDate);
+  const cacheKey = canFilterSqlDate ? `xrs:created:${startDate}|${endDate}` : 'xrs:all';
+  const cached = getCachedXrsRows<ProjectedRow[]>(cacheKey);
+  if (cached) return cached;
+
+  const gteDate = canFilterSqlDate && startDate ? new Date(`${startDate}T00:00:00.000-03:00`) : null;
+  const lteDate = canFilterSqlDate && endDate ? new Date(`${endDate}T23:59:59.999-03:00`) : null;
+
+  const whereParts: Prisma.Sql[] = [];
+  if (gteDate && !isNaN(gteDate.getTime())) whereParts.push(Prisma.sql`"createdAt" >= ${gteDate}`);
+  if (lteDate && !isNaN(lteDate.getTime())) whereParts.push(Prisma.sql`"createdAt" <= ${lteDate}`);
+  const whereSql =
+    whereParts.length > 0
+      ? Prisma.sql`WHERE ${Prisma.join(whereParts, ' AND ')}`
+      : Prisma.empty;
+
   try {
-    return await prisma.$queryRaw<ProjectedRow[]>`
+    const rows = await prisma.$queryRaw<ProjectedRow[]>`
       WITH base AS (
         SELECT
           id,
@@ -145,6 +173,7 @@ async function fetchProjectedRows(): Promise<ProjectedRow[]> {
             ELSE '{}'::jsonb
           END AS cd
         FROM "LocalReservation"
+        ${whereSql}
       )
       SELECT
         id,
@@ -191,11 +220,15 @@ async function fetchProjectedRows(): Promise<ProjectedRow[]> {
         ) AS "splitNetTotalBrl",
         NULLIF(cd#>>'{paymentSplit,online,netSubtotalBRL}', '')::double precision AS "splitOnlineNetBrl",
         NULLIF(cd#>>'{paymentSplit,counter,netSubtotalBRL}', '')::double precision AS "splitCounterNetBrl",
+        NULLIF(cd#>>'{paymentSplit,online,netSubtotalLocal}', '')::double precision AS "splitOnlineNetLocal",
+        NULLIF(cd#>>'{paymentSplit,counter,netSubtotalLocal}', '')::double precision AS "splitCounterNetLocal",
         NULLIF(cd#>>'{booking,car,totalRateEstimateInBookingCurrency}', '')::double precision AS "carTotalRateBrl",
         NULLIF(cd#>>'{booking,car,totalRateEstimate}', '')::double precision AS "carTotalRateLocal",
         cd#>>'{booking,car,currency}' AS "carCurrency",
         NULLIF(cd#>>'{booking,car,exchangeRate}', '')::double precision AS "carExchangeRate",
         breakdown->>'source' AS "xrsSource",
+        NULLIF(breakdown->>'onlineDueLocal', '')::double precision AS "onlineDueLocal",
+        NULLIF(breakdown->>'counterDueLocal', '')::double precision AS "counterDueLocal",
         NULLIF(breakdown->>'onlineDueBrl', '')::double precision AS "onlineDueBrl",
         NULLIF(breakdown->>'counterDueBrl', '')::double precision AS "counterDueBrl",
         breakdown->'quoteRaw' AS "quoteRaw",
@@ -204,9 +237,15 @@ async function fetchProjectedRows(): Promise<ProjectedRow[]> {
       FROM base
       ORDER BY "createdAt" DESC
     `;
+    setCachedXrsRows(cacheKey, rows);
+    return rows;
   } catch (sqlErr) {
     console.warn('[comissoes-xrs GET] Fallback para findMany:', (sqlErr as any)?.message);
+    const createdAtFilter: any = {};
+    if (gteDate && !isNaN(gteDate.getTime())) createdAtFilter.gte = gteDate;
+    if (lteDate && !isNaN(lteDate.getTime())) createdAtFilter.lte = lteDate;
     const rows = await prisma.localReservation.findMany({
+      where: Object.keys(createdAtFilter).length > 0 ? { createdAt: createdAtFilter } : undefined,
       orderBy: { createdAt: 'desc' },
       select: {
         id: true,
@@ -226,7 +265,7 @@ async function fetchProjectedRows(): Promise<ProjectedRow[]> {
         xrsQuoteBreakdown: true,
       },
     });
-    return rows.map((row) => {
+    const mappedFallback = rows.map((row) => {
       const parsed = parseCustomerData(row.customerData);
       const booking = parsed?.booking || {};
       const bd = (row.xrsQuoteBreakdown && typeof row.xrsQuoteBreakdown === 'object'
@@ -264,11 +303,15 @@ async function fetchProjectedRows(): Promise<ProjectedRow[]> {
         splitNetTotalBrl: parsed?.paymentSplit?.totalRateEstimateBRL ?? parsed?.paymentSplit?.netTotalBRL ?? null,
         splitOnlineNetBrl: parsed?.paymentSplit?.online?.netSubtotalBRL ?? null,
         splitCounterNetBrl: parsed?.paymentSplit?.counter?.netSubtotalBRL ?? null,
+        splitOnlineNetLocal: parsed?.paymentSplit?.online?.netSubtotalLocal ?? null,
+        splitCounterNetLocal: parsed?.paymentSplit?.counter?.netSubtotalLocal ?? null,
         carTotalRateBrl: booking?.car?.totalRateEstimateInBookingCurrency ?? null,
         carTotalRateLocal: booking?.car?.totalRateEstimate ?? null,
         carCurrency: booking?.car?.currency ?? null,
         carExchangeRate: booking?.car?.exchangeRate ?? null,
         xrsSource: bd?.source ?? null,
+        onlineDueLocal: bd?.onlineDueLocal ?? null,
+        counterDueLocal: bd?.counterDueLocal ?? null,
         onlineDueBrl: bd?.onlineDueBrl ?? null,
         counterDueBrl: bd?.counterDueBrl ?? null,
         quoteRaw: bd?.quoteRaw ?? null,
@@ -276,6 +319,8 @@ async function fetchProjectedRows(): Promise<ProjectedRow[]> {
         optionalInsurances: bd?.optionalInsurances ?? null,
       };
     });
+    setCachedXrsRows(cacheKey, mappedFallback);
+    return mappedFallback;
   }
 }
 
@@ -301,16 +346,21 @@ export async function GET(request: Request) {
     const exportMode = (searchParams.get('export') || '').trim().toLowerCase();
     const isCsvExport = exportMode === 'csv';
     const isPoaCsvExport = exportMode === 'csv_poa';
+    const refreshRates = searchParams.get('refreshRates') === '1';
     const page = Math.max(1, Number(searchParams.get('page')) || 1);
     const pageSize = Math.min(100, Math.max(10, Number(searchParams.get('pageSize')) || 25));
 
-    const [rateCfg, projectedRows, couponUsages] = await Promise.all([
+    const hasSqlCreatedAtFilter = dateField === 'createdAt' && Boolean(startDate || endDate);
+
+    const [rateCfg, projectedRows, couponUsages, liveRates, totalInDbAll] = await Promise.all([
       prisma.contentBlock.findUnique({ where: { key: 'COMMISSION_RATE' } }),
-      fetchProjectedRows(),
+      fetchProjectedRows(startDate, endDate, dateField),
       prisma.couponUsage.findMany({
         where: { resNumber: { not: null }, status: { notIn: ['CANCELLED', 'REFUNDED'] } },
         select: { resNumber: true, discountAmount: true },
       }).catch(() => []),
+      getLiveExchangeRates({ forceRefresh: refreshRates }),
+      hasSqlCreatedAtFilter ? prisma.localReservation.count().catch(() => null) : Promise.resolve(null),
     ]);
 
     const rate = rateCfg?.value_ptBR ? parseFloat(rateCfg.value_ptBR) || 0 : 0;
@@ -339,30 +389,77 @@ export async function GET(request: Request) {
       const isZeroExcess = tarifa === 'ETO_ZERO';
 
       const lightBreakdown = row.quoteRaw ? ({ quoteRaw: row.quoteRaw } as Partial<XrsQuoteBreakdown>) : null;
-      const metrics = computeDisplayMetricsFromDb({
-        netAmount: row.netAmount,
-        netCurrency: row.netCurrency,
-        markupAmount: row.markupAmount,
-        exchangeRate: row.exchangeRate,
-        totalAmount: row.totalAmount,
-        totalAmountBrl: row.totalAmountBrl,
-        xrsQuoteBreakdown: lightBreakdown,
-      });
+      const rawCurrency = (
+        row.netCurrency ||
+        (row.quoteRaw && typeof row.quoteRaw === 'object' ? (row.quoteRaw as any).currency : null) ||
+        row.carCurrency ||
+        null
+      )
+        ? String(
+            row.netCurrency ||
+              (row.quoteRaw && typeof row.quoteRaw === 'object' ? (row.quoteRaw as any).currency : null) ||
+              row.carCurrency
+          )
+            .trim()
+            .toUpperCase()
+        : null;
+
+      const xmlExchangeRate =
+        numOrNull(row.exchangeRate) ??
+        numOrNull(row.quoteRaw && typeof row.quoteRaw === 'object' ? (row.quoteRaw as any).exchangeRate : null) ??
+        numOrNull(row.carExchangeRate) ??
+        (rawCurrency === 'BRL' ? 1 : null);
+
+      const liveRateInfo = resolveLiveRateToBrl(rawCurrency, liveRates, xmlExchangeRate);
+      const exchangeRate = liveRateInfo.rate;
+
+      const metrics = computeDisplayMetricsFromDb(
+        {
+          netAmount: row.netAmount,
+          netCurrency: row.netCurrency,
+          markupAmount: row.markupAmount,
+          exchangeRate: row.exchangeRate,
+          totalAmount: row.totalAmount,
+          totalAmountBrl: row.totalAmountBrl,
+          xrsQuoteBreakdown: lightBreakdown,
+        },
+        { liveExchangeRate: liveRateInfo.isLive ? exchangeRate : null }
+      );
 
       const cieloPaidBrl = row.amountInCents ? round2(row.amountInCents / 100) : 0;
+      const netCurrency = metrics.netCurrency ?? rawCurrency;
 
-      // Prioriza snapshot XRS oficial (totalAmountBrl / onlineDueBrl / counterDueBrl),
-      // com fallback para paymentSplit e booking.car quando ainda não houve backfill
-      const totalXrsBrl = metrics.totalBrl ?? numOrNull(row.splitNetTotalBrl) ?? numOrNull(row.carTotalRateBrl);
+      // Prioriza conversão pelo câmbio atual quando há valor na moeda local; fallback para valores salvos em BRL
       const originalXrsLocal = metrics.totalLocal ?? numOrNull(row.carTotalRateLocal);
-      const netCurrency = metrics.netCurrency ?? (row.carCurrency ? String(row.carCurrency).trim().toUpperCase() : null);
-      const exchangeRate = metrics.exchangeRate ?? numOrNull(row.carExchangeRate);
+      const totalXrsBrl =
+        metrics.totalBrl ??
+        convertLocalOrBrl(
+          originalXrsLocal,
+          row.splitNetTotalBrl ?? row.carTotalRateBrl,
+          netCurrency,
+          liveRateInfo.isLive ? exchangeRate : null
+        );
 
-      const onlineDueBrl = numOrNull(row.onlineDueBrl) ?? numOrNull(row.splitOnlineNetBrl);
-      const counterDueBrl = numOrNull(row.counterDueBrl) ?? numOrNull(row.splitCounterNetBrl);
+      const onlineDueLocal = numOrNull(row.onlineDueLocal) ?? numOrNull(row.splitOnlineNetLocal);
+      const counterDueLocal = numOrNull(row.counterDueLocal) ?? numOrNull(row.splitCounterNetLocal);
+      const onlineDueBrl = convertLocalOrBrl(
+        onlineDueLocal,
+        row.onlineDueBrl ?? row.splitOnlineNetBrl,
+        netCurrency,
+        liveRateInfo.isLive ? exchangeRate : null
+      );
+      const counterDueBrl = convertLocalOrBrl(
+        counterDueLocal,
+        row.counterDueBrl ?? row.splitCounterNetBrl,
+        netCurrency,
+        liveRateInfo.isLive ? exchangeRate : null
+      );
 
       const chargeLinesArr = Array.isArray(row.chargeLines) ? row.chargeLines : [];
-      const noMarkupItemsBrl = computeNoMarkupItemsBrlFromChargeLines(chargeLinesArr, isZeroExcess);
+      const noMarkupItemsBrl = computeNoMarkupItemsBrlFromChargeLines(chargeLinesArr, isZeroExcess, {
+        liveExchangeRate: liveRateInfo.isLive ? exchangeRate : null,
+        currency: netCurrency,
+      });
 
       const adminMarkupPercent = isPoa ? 0 : numOrNull(row.adminMarkupPercent);
       const couponCode = row.couponCode ? String(row.couponCode).toUpperCase() : null;
@@ -392,6 +489,7 @@ export async function GET(request: Request) {
         chargeLines: chargeLinesArr,
         exchangeRate,
         currency: netCurrency,
+        useLiveExchangeRate: liveRateInfo.isLive,
       });
 
       const customerName = `${row.nome || ''} ${row.sobrenome || ''}`.trim() || '—';
@@ -401,8 +499,13 @@ export async function GET(request: Request) {
       const optionalTotalBrl = optArr.length
         ? round2(
             optArr.reduce((acc: number, ins: any) => {
-              const v = Number(ins?.rentalPriceBrlAI ?? ins?.rentalPriceAI ?? 0);
-              return acc + (Number.isFinite(v) ? v : 0);
+              const v = convertLocalOrBrl(
+                ins?.rentalPriceAI,
+                ins?.rentalPriceBrlAI ?? ins?.rentalPriceAI,
+                netCurrency,
+                liveRateInfo.isLive ? exchangeRate : null
+              );
+              return acc + (v ?? 0);
             }, 0)
           )
         : 0;
@@ -437,6 +540,8 @@ export async function GET(request: Request) {
         originalXrsLocal: originalXrsLocal !== null ? round2(originalXrsLocal) : null,
         netCurrency,
         exchangeRate,
+        exchangeRateIsLive: liveRateInfo.isLive,
+        xmlExchangeRate,
         markupBaseBrl: audit.markupBaseBrl,
         noMarkupItemsBrl: audit.noMarkupItemsBrl,
         clientTotalBrl: audit.clientTotalBrl,
@@ -905,6 +1010,18 @@ export async function GET(request: Request) {
       rate,
       europcarPoaRate: EUROPCAR_POA_COMMISSION_RATE,
       stations: Array.from(stationsSet).sort(),
+      exchangeRates: {
+        source: liveRates.source,
+        updatedAt: liveRates.updatedAt,
+        ratesToBrl: {
+          EUR: liveRates.ratesToBrl.EUR ?? null,
+          USD: liveRates.ratesToBrl.USD ?? null,
+          GBP: liveRates.ratesToBrl.GBP ?? null,
+          CHF: liveRates.ratesToBrl.CHF ?? null,
+          ZAR: liveRates.ratesToBrl.ZAR ?? null,
+          BRL: 1,
+        },
+      },
       totals,
       pagination: {
         page: safePage,
@@ -913,7 +1030,7 @@ export async function GET(request: Request) {
         totalPages,
       },
       reservations: reservationsWithDetails,
-      totalRecordsInDb: mappedRows.length,
+      totalRecordsInDb: totalInDbAll !== null ? totalInDbAll : mappedRows.length,
     });
   } catch (error: any) {
     console.error('[comissoes-xrs GET] Erro:', error);

@@ -1,11 +1,13 @@
 import type { Prisma } from '@prisma/client';
 import prisma from '@/lib/prisma';
 import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
+import { getLiveExchangeRates, resolveLiveRateToBrl } from '@/lib/commissions/liveExchangeRates';
 import {
   computeDisplayMetricsFromDb,
   computeEuropcarPoaCommissionFromChargeLines,
   computeNoMarkupItemsBrlFromChargeLines,
   computeRealMarkupAudit,
+  convertLocalOrBrl,
   round2,
   type XrsQuoteBreakdown,
 } from '@/lib/commissions/xrsNetExtractor';
@@ -129,11 +131,15 @@ interface ProjectedRow {
   splitNetTotalBrl: any;
   splitOnlineNetBrl: any;
   splitCounterNetBrl: any;
+  splitOnlineNetLocal: any;
+  splitCounterNetLocal: any;
   carTotalRateBrl: any;
   carTotalRateLocal: any;
   carCurrency: string | null;
   carExchangeRate: any;
   xrsSource: string | null;
+  onlineDueLocal: any;
+  counterDueLocal: any;
   onlineDueBrl: any;
   counterDueBrl: any;
   quoteRaw: any;
@@ -212,11 +218,15 @@ async function fetchProjectedComissoesRows(): Promise<ProjectedRow[]> {
         ) AS "splitNetTotalBrl",
         NULLIF(cd#>>'{paymentSplit,online,netSubtotalBRL}', '')::double precision AS "splitOnlineNetBrl",
         NULLIF(cd#>>'{paymentSplit,counter,netSubtotalBRL}', '')::double precision AS "splitCounterNetBrl",
+        NULLIF(cd#>>'{paymentSplit,online,netSubtotalLocal}', '')::double precision AS "splitOnlineNetLocal",
+        NULLIF(cd#>>'{paymentSplit,counter,netSubtotalLocal}', '')::double precision AS "splitCounterNetLocal",
         NULLIF(cd#>>'{booking,car,totalRateEstimateInBookingCurrency}', '')::double precision AS "carTotalRateBrl",
         NULLIF(cd#>>'{booking,car,totalRateEstimate}', '')::double precision AS "carTotalRateLocal",
         cd#>>'{booking,car,currency}' AS "carCurrency",
         NULLIF(cd#>>'{booking,car,exchangeRate}', '')::double precision AS "carExchangeRate",
         breakdown->>'source' AS "xrsSource",
+        NULLIF(breakdown->>'onlineDueLocal', '')::double precision AS "onlineDueLocal",
+        NULLIF(breakdown->>'counterDueLocal', '')::double precision AS "counterDueLocal",
         NULLIF(breakdown->>'onlineDueBrl', '')::double precision AS "onlineDueBrl",
         NULLIF(breakdown->>'counterDueBrl', '')::double precision AS "counterDueBrl",
         breakdown->'quoteRaw' AS "quoteRaw",
@@ -284,11 +294,15 @@ async function fetchProjectedComissoesRows(): Promise<ProjectedRow[]> {
         splitNetTotalBrl: parsed?.paymentSplit?.totalRateEstimateBRL ?? parsed?.paymentSplit?.netTotalBRL ?? null,
         splitOnlineNetBrl: parsed?.paymentSplit?.online?.netSubtotalBRL ?? null,
         splitCounterNetBrl: parsed?.paymentSplit?.counter?.netSubtotalBRL ?? null,
+        splitOnlineNetLocal: parsed?.paymentSplit?.online?.netSubtotalLocal ?? null,
+        splitCounterNetLocal: parsed?.paymentSplit?.counter?.netSubtotalLocal ?? null,
         carTotalRateBrl: booking?.car?.totalRateEstimateInBookingCurrency ?? null,
         carTotalRateLocal: booking?.car?.totalRateEstimate ?? null,
         carCurrency: booking?.car?.currency ?? null,
         carExchangeRate: booking?.car?.exchangeRate ?? null,
         xrsSource: bd?.source ?? null,
+        onlineDueLocal: bd?.onlineDueLocal ?? null,
+        counterDueLocal: bd?.counterDueLocal ?? null,
         onlineDueBrl: bd?.onlineDueBrl ?? null,
         counterDueBrl: bd?.counterDueBrl ?? null,
         quoteRaw: bd?.quoteRaw ?? null,
@@ -358,7 +372,7 @@ export async function executeMovimentacoesMcpTool(
       const searchQ = String(args.busca || '').trim().toLowerCase();
       const limit = Math.min(100, Math.max(1, Number(args.limit) || 30));
 
-      const [rateCfg, projectedRows, couponUsages] = await Promise.all([
+      const [rateCfg, projectedRows, couponUsages, liveRates] = await Promise.all([
         prisma.contentBlock.findUnique({ where: { key: 'COMMISSION_RATE' } }),
         fetchProjectedComissoesRows(),
         prisma.couponUsage
@@ -367,6 +381,7 @@ export async function executeMovimentacoesMcpTool(
             select: { resNumber: true, discountAmount: true },
           })
           .catch(() => []),
+        getLiveExchangeRates(),
       ]);
 
       const rate = rateCfg?.value_ptBR ? parseFloat(rateCfg.value_ptBR) || 0 : 0;
@@ -392,23 +407,62 @@ export async function executeMovimentacoesMcpTool(
         const isZeroExcess = tarifa === 'ETO_ZERO';
 
         const lightBreakdown = row.quoteRaw ? ({ quoteRaw: row.quoteRaw } as Partial<XrsQuoteBreakdown>) : null;
-        const metrics = computeDisplayMetricsFromDb({
-          netAmount: row.netAmount,
-          netCurrency: row.netCurrency,
-          markupAmount: row.markupAmount,
-          exchangeRate: row.exchangeRate,
-          totalAmount: row.totalAmount,
-          totalAmountBrl: row.totalAmountBrl,
-          xrsQuoteBreakdown: lightBreakdown,
-        });
+        const rawCurrency =
+          row.netCurrency ||
+          (row.quoteRaw && typeof row.quoteRaw === 'object' ? (row.quoteRaw as any).currency : null) ||
+          row.carCurrency ||
+          null;
+        const netCurrency = rawCurrency ? String(rawCurrency).trim().toUpperCase() : null;
+        const xmlExchangeRate =
+          numOrNull(row.exchangeRate) ??
+          numOrNull(row.quoteRaw && typeof row.quoteRaw === 'object' ? (row.quoteRaw as any).exchangeRate : null) ??
+          numOrNull(row.carExchangeRate) ??
+          (netCurrency === 'BRL' ? 1 : null);
+        const liveRateInfo = resolveLiveRateToBrl(netCurrency, liveRates, xmlExchangeRate);
+        const exchangeRate = liveRateInfo.rate;
+
+        const metrics = computeDisplayMetricsFromDb(
+          {
+            netAmount: row.netAmount,
+            netCurrency: row.netCurrency,
+            markupAmount: row.markupAmount,
+            exchangeRate: row.exchangeRate,
+            totalAmount: row.totalAmount,
+            totalAmountBrl: row.totalAmountBrl,
+            xrsQuoteBreakdown: lightBreakdown,
+          },
+          { liveExchangeRate: liveRateInfo.isLive ? exchangeRate : null }
+        );
 
         const cieloPaidBrl = row.amountInCents ? round2(row.amountInCents / 100) : 0;
-        const totalXrsBrl = metrics.totalBrl ?? numOrNull(row.splitNetTotalBrl) ?? numOrNull(row.carTotalRateBrl);
-        const onlineDueBrl = numOrNull(row.onlineDueBrl) ?? numOrNull(row.splitOnlineNetBrl);
-        const counterDueBrl = numOrNull(row.counterDueBrl) ?? numOrNull(row.splitCounterNetBrl);
+        const totalXrsBrl =
+          metrics.totalBrl ??
+          convertLocalOrBrl(
+            metrics.totalLocal ?? numOrNull(row.carTotalRateLocal),
+            row.splitNetTotalBrl ?? row.carTotalRateBrl,
+            netCurrency,
+            liveRateInfo.isLive ? exchangeRate : null
+          );
+        const onlineDueLocal = numOrNull(row.onlineDueLocal) ?? numOrNull(row.splitOnlineNetLocal);
+        const counterDueLocal = numOrNull(row.counterDueLocal) ?? numOrNull(row.splitCounterNetLocal);
+        const onlineDueBrl = convertLocalOrBrl(
+          onlineDueLocal,
+          row.onlineDueBrl ?? row.splitOnlineNetBrl,
+          netCurrency,
+          liveRateInfo.isLive ? exchangeRate : null
+        );
+        const counterDueBrl = convertLocalOrBrl(
+          counterDueLocal,
+          row.counterDueBrl ?? row.splitCounterNetBrl,
+          netCurrency,
+          liveRateInfo.isLive ? exchangeRate : null
+        );
 
         const chargeLinesArr = Array.isArray(row.chargeLines) ? row.chargeLines : [];
-        const noMarkupItemsBrl = computeNoMarkupItemsBrlFromChargeLines(chargeLinesArr, isZeroExcess);
+        const noMarkupItemsBrl = computeNoMarkupItemsBrlFromChargeLines(chargeLinesArr, isZeroExcess, {
+          liveExchangeRate: liveRateInfo.isLive ? exchangeRate : null,
+          currency: netCurrency,
+        });
         const adminMarkupPercent = isPoa ? 0 : numOrNull(row.adminMarkupPercent);
         const couponCode = row.couponCode ? String(row.couponCode).toUpperCase() : null;
         const couponFromUsage = row.resNumber ? couponByRes.get(String(row.resNumber).trim()) : undefined;
@@ -433,8 +487,9 @@ export async function executeMovimentacoesMcpTool(
           status: row.status,
           operationalStatus: opStatus,
           chargeLines: chargeLinesArr,
-          exchangeRate: metrics.exchangeRate ?? numOrNull(row.carExchangeRate),
-          currency: metrics.netCurrency ?? (row.carCurrency ? String(row.carCurrency).trim().toUpperCase() : null),
+          exchangeRate,
+          currency: netCurrency,
+          useLiveExchangeRate: liveRateInfo.isLive,
         });
 
         return {

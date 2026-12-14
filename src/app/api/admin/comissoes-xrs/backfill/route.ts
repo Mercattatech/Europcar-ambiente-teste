@@ -4,6 +4,7 @@ import prisma from '@/lib/prisma';
 import { checkAdmin } from '@/lib/checkAdmin';
 import { readBooking } from '@/lib/europcar/xrsClient';
 import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
+import { invalidateAllComissoesCaches } from '@/lib/commissions/commissionsCache';
 import {
   extractXrsNetFromReservationNode,
   extractXrsNetFromXml,
@@ -24,28 +25,32 @@ export async function GET() {
   try {
     await ensureXrsNetColumns();
 
-    const [totalWithResNumber, withNet, pending, netUnavailable, checkedOutCount] = await Promise.all([
-      prisma.localReservation.count({ where: { resNumber: { not: null } } }),
-      prisma.localReservation.count({ where: { resNumber: { not: null }, netAmount: { not: null } } }),
-      prisma.localReservation.count({
-        where: { resNumber: { not: null }, xrsQuoteBreakdown: { equals: Prisma.DbNull } },
-      }),
-      prisma.localReservation.count({
-        where: {
-          resNumber: { not: null },
-          netAmount: null,
-          NOT: { xrsQuoteBreakdown: { equals: Prisma.DbNull } },
-        },
-      }),
-      prisma.localReservation.count({ where: { operationalStatus: 'CO' } }),
-    ]);
+    // 1 única query SQL agregada (5x mais rápida que 5 count() separados)
+    const [row] = await prisma.$queryRaw<
+      Array<{
+        total: number;
+        withNet: number;
+        pending: number;
+        netUnavailable: number;
+        checkedOutCount: number;
+      }>
+    >`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE "net_amount" IS NOT NULL)::int AS "withNet",
+        COUNT(*) FILTER (WHERE "xrs_quote_breakdown" IS NULL)::int AS pending,
+        COUNT(*) FILTER (WHERE "net_amount" IS NULL AND "xrs_quote_breakdown" IS NOT NULL)::int AS "netUnavailable",
+        COUNT(*) FILTER (WHERE "operationalStatus" = 'CO')::int AS "checkedOutCount"
+      FROM "LocalReservation"
+      WHERE "resNumber" IS NOT NULL
+    `;
 
     return NextResponse.json({
-      total: totalWithResNumber,
-      withNet,
-      pending,
-      netUnavailable,
-      checkedOutCount,
+      total: Number(row?.total || 0),
+      withNet: Number(row?.withNet || 0),
+      pending: Number(row?.pending || 0),
+      netUnavailable: Number(row?.netUnavailable || 0),
+      checkedOutCount: Number(row?.checkedOutCount || 0),
     });
   } catch (error: any) {
     console.error('[comissoes-xrs/backfill GET] Erro:', error);
@@ -101,29 +106,46 @@ export async function POST(request: Request) {
       new Set(batch.map((r) => String(r.resNumber || '').trim()).filter(Boolean))
     );
 
-    // 1 única query em LogXRS para todo o lote (em vez de N varreduras individuais)
+    // Busca bookReservation separadamente primeiro para nunca ser expulso por centenas de search.searchbyid
     const logsByRes = new Map<string, Array<{ action: string; xmlResponse: string }>>();
     if (batchResNumbers.length > 0 && mode !== 'missing_xrs') {
-      const batchLogs = await prisma.logXRS.findMany({
+      const bookLogs = await prisma.logXRS.findMany({
         where: {
-          action: { in: ['bookReservation', 'search.searchbyid'] },
+          action: 'bookReservation',
           hasError: false,
           OR: batchResNumbers.map((rn) => ({ xmlResponse: { contains: rn } })),
         },
         orderBy: { createdAt: 'desc' },
-        take: batchResNumbers.length * 4,
+        take: batchResNumbers.length * 2,
         select: { action: true, xmlResponse: true },
       });
 
+      const foundBookRes = new Set<string>();
       for (const rn of batchResNumbers) {
-        const matched = batchLogs
-          .filter((l) => l.xmlResponse && l.xmlResponse.includes(rn))
-          .sort((a, b) => {
-            if (a.action === 'bookReservation' && b.action !== 'bookReservation') return -1;
-            if (a.action !== 'bookReservation' && b.action === 'bookReservation') return 1;
-            return 0;
-          });
-        logsByRes.set(rn, matched);
+        const matchedBooks = bookLogs.filter((l) => l.xmlResponse && l.xmlResponse.includes(rn));
+        if (matchedBooks.length > 0) {
+          foundBookRes.add(rn);
+          logsByRes.set(rn, matchedBooks);
+        }
+      }
+
+      const remainingResNumbers = batchResNumbers.filter((rn) => !foundBookRes.has(rn));
+      if (remainingResNumbers.length > 0) {
+        const searchLogs = await prisma.logXRS.findMany({
+          where: {
+            action: 'search.searchbyid',
+            hasError: false,
+            OR: remainingResNumbers.map((rn) => ({ xmlResponse: { contains: rn } })),
+          },
+          orderBy: { createdAt: 'desc' },
+          take: remainingResNumbers.length * 3,
+          select: { action: true, xmlResponse: true },
+        });
+
+        for (const rn of remainingResNumbers) {
+          const matched = searchLogs.filter((l) => l.xmlResponse && l.xmlResponse.includes(rn));
+          logsByRes.set(rn, matched);
+        }
       }
     }
 
@@ -287,6 +309,9 @@ export async function POST(request: Request) {
     }
 
     const filledTotal = filledFromLog + filledFromXrs;
+    if (processedCount > 0) {
+      invalidateAllComissoesCaches();
+    }
     const nextOffset =
       mode === 'pending'
         ? 0

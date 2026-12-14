@@ -20,6 +20,9 @@ export async function ensureXrsNetColumns(): Promise<void> {
       `ALTER TABLE "LocalReservation" ADD COLUMN IF NOT EXISTS "total_amount" DECIMAL(12, 2)`,
       `ALTER TABLE "LocalReservation" ADD COLUMN IF NOT EXISTS "total_amount_brl" DECIMAL(12, 2)`,
       `ALTER TABLE "LocalReservation" ADD COLUMN IF NOT EXISTS "xrs_quote_breakdown" JSONB`,
+      `CREATE INDEX IF NOT EXISTS "idx_local_res_created_at" ON "LocalReservation" ("createdAt" DESC)`,
+      `CREATE INDEX IF NOT EXISTS "idx_local_res_status_created" ON "LocalReservation" ("status", "createdAt" DESC)`,
+      `CREATE INDEX IF NOT EXISTS "idx_logxrs_action_created" ON "LogXRS" ("action", "createdAt" DESC)`,
     ];
     for (const sql of ddlStatements) {
       await prisma.$executeRawUnsafe(sql);

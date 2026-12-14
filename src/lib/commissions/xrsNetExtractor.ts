@@ -402,21 +402,54 @@ export async function extractXrsNetFromXml(
 }
 
 /**
- * Calcula valores BRL e % markup para exibição lendo exclusivamente o snapshot gravado no banco.
- * Nunca consulta câmbio do dia e nunca estima net ausente.
+ * Converte um valor em moeda estrangeira para BRL usando o câmbio atual quando disponível,
+ * ou mantém o fallback em BRL já gravado na reserva.
  */
-export function computeDisplayMetricsFromDb(row: DbXrsRowLike): DisplayMetricsFromDb {
+export function convertLocalOrBrl(
+  localVal: number | null | undefined,
+  fallbackBrl: number | null | undefined,
+  currency: string | null | undefined,
+  liveRate: number | null | undefined
+): number | null {
+  const cur = String(currency || '').trim().toUpperCase();
+  const loc = parseNumOrNull(localVal);
+  const fb = parseNumOrNull(fallbackBrl);
+  const rate = parseNumOrNull(liveRate);
+
+  if (cur === 'BRL') {
+    if (loc !== null) return round2(loc);
+    return fb !== null ? round2(fb) : null;
+  }
+
+  if (loc !== null && rate !== null && rate > 0) {
+    return round2(loc * rate);
+  }
+  return fb !== null ? round2(fb) : null;
+}
+
+/**
+ * Calcula valores BRL e % markup para exibição.
+ * Quando `opts.liveExchangeRate` é informado para moedas diferentes de BRL, converte pelo câmbio atual.
+ */
+export function computeDisplayMetricsFromDb(
+  row: DbXrsRowLike,
+  opts?: { liveExchangeRate?: number | null }
+): DisplayMetricsFromDb {
   const netLocal = parseNumOrNull(row.netAmount);
   const markupLocal = parseNumOrNull(row.markupAmount);
   const totalLocal = parseNumOrNull(row.totalAmount);
   const totalAmountBrl = parseNumOrNull(row.totalAmountBrl);
   const netCurrency = row.netCurrency ? String(row.netCurrency).trim().toUpperCase() : null;
 
+  const liveOverride = parseNumOrNull(opts?.liveExchangeRate);
   let exchangeRate = parseNumOrNull(row.exchangeRate);
-  if (exchangeRate === null && netCurrency === 'BRL') {
+  if (netCurrency === 'BRL') {
     exchangeRate = 1;
+  } else if (liveOverride !== null && liveOverride > 0) {
+    exchangeRate = liveOverride;
   }
 
+  const useLiveOverride = netCurrency !== 'BRL' && liveOverride !== null && liveOverride > 0;
   const hasNet = netLocal !== null && netLocal > 0 && markupLocal !== null;
 
   // Preferir atributos originais do quoteRaw se presentes no breakdown para respeitar Regra 4 (não arredondar antes de multiplicar pelo câmbio)
@@ -425,7 +458,9 @@ export function computeDisplayMetricsFromDb(row: DbXrsRowLike): DisplayMetricsFr
     : null;
   const rawXrsBase = rawQuote ? parseNumOrNull(rawQuote.xrsBasePrice) : null;
   const rawTotal = rawQuote ? parseNumOrNull(rawQuote.totalRateEstimate ?? rawQuote.totalRateEstimateInRentingCurrency) : null;
-  const rawExch = rawQuote ? (parseNumOrNull(rawQuote.exchangeRate) ?? exchangeRate) : exchangeRate;
+  const rawExch = useLiveOverride
+    ? liveOverride
+    : (rawQuote ? (parseNumOrNull(rawQuote.exchangeRate) ?? exchangeRate) : exchangeRate);
 
   let netBrl: number | null = null;
   let markupBrl: number | null = null;
@@ -450,14 +485,17 @@ export function computeDisplayMetricsFromDb(row: DbXrsRowLike): DisplayMetricsFr
     }
   }
 
+  const totalLocalForCalc = rawTotal !== null && rawTotal > 0 ? rawTotal : totalLocal;
   const totalBrl =
-    totalAmountBrl !== null
-      ? round2(totalAmountBrl)
-      : totalLocal !== null && exchangeRate !== null
-        ? round2(totalLocal * exchangeRate)
-        : netCurrency === 'BRL' && totalLocal !== null
-          ? round2(totalLocal)
-          : null;
+    useLiveOverride && totalLocalForCalc !== null
+      ? round2(totalLocalForCalc * liveOverride!)
+      : totalAmountBrl !== null
+        ? round2(totalAmountBrl)
+        : totalLocal !== null && exchangeRate !== null
+          ? round2(totalLocal * exchangeRate)
+          : netCurrency === 'BRL' && totalLocal !== null
+            ? round2(totalLocal)
+            : null;
 
   return {
     hasNet,
@@ -544,9 +582,14 @@ export interface RealMarkupAuditResult {
  */
 export function computeNoMarkupItemsBrlFromChargeLines(
   chargeLines: XrsChargeLineBreakdown[] | null | undefined,
-  isZeroExcess = false
+  isZeroExcess = false,
+  opts?: { liveExchangeRate?: number | null; currency?: string | null }
 ): number {
   if (!Array.isArray(chargeLines) || chargeLines.length === 0) return 0;
+
+  const cur = String(opts?.currency || '').trim().toUpperCase();
+  const liveRate = parseNumOrNull(opts?.liveExchangeRate);
+  const useLive = cur !== 'BRL' && liveRate !== null && liveRate > 0;
 
   let extrasBrl = 0;
   let snowPreVatBrl = 0;
@@ -557,6 +600,11 @@ export function computeNoMarkupItemsBrlFromChargeLines(
   let counterBaseNonVatCount = 0;
 
   for (const cl of chargeLines) {
+    const rawPrice = parseNumOrNull(cl.price);
+    const brl = useLive && rawPrice !== null
+      ? rawPrice * liveRate!
+      : (Number(cl.priceInBookingCurrency) || 0);
+
     const lineForSplit: SplitLine = {
       chrgTy: String(cl.chrgTy || ''),
       auxK: String(cl.auxK || '').toUpperCase(),
@@ -564,11 +612,10 @@ export function computeNoMarkupItemsBrlFromChargeLines(
       label: String(cl.chrgTyDesc || ''),
       mapped: false,
       side: cl.payerSide === 'online' ? 'online' : 'counter',
-      priceBRL: Number(cl.priceInBookingCurrency) || 0,
+      priceBRL: brl,
       priceLocal: Number(cl.price) || 0,
     };
 
-    const brl = Number(cl.priceInBookingCurrency) || 0;
     if (cl.payerSide === 'counter' && lineForSplit.chrgTy === '00028') {
       const pct = Number(cl.chrgPct || 0);
       if (pct > 0 && pct <= 100) counterVatPct = pct;
@@ -640,6 +687,7 @@ export function computeEuropcarPoaCommissionFromChargeLines(params: {
   exchangeRate?: number | null;
   currency?: string | null;
   commissionRate?: number;
+  useLiveExchangeRate?: boolean;
 }): EuropcarPoaCommissionResult {
   const rate =
     params.commissionRate !== undefined && Number.isFinite(Number(params.commissionRate))
@@ -698,7 +746,9 @@ export function computeEuropcarPoaCommissionFromChargeLines(params: {
 
   const cur = String(params.currency || '').trim().toUpperCase();
   const ex = params.exchangeRate !== null && params.exchangeRate !== undefined ? Number(params.exchangeRate) : NaN;
-  if (rawBrl <= 0 && rawLocal > 0) {
+  const shouldForceLive = Boolean(params.useLiveExchangeRate && cur !== 'BRL' && Number.isFinite(ex) && ex > 0);
+
+  if (rawLocal > 0 && (shouldForceLive || rawBrl <= 0)) {
     if (cur === 'BRL') {
       rawBrl = rawLocal;
     } else if (Number.isFinite(ex) && ex > 0) {
@@ -706,7 +756,7 @@ export function computeEuropcarPoaCommissionFromChargeLines(params: {
     }
   }
 
-  if (discountBrlRaw === 0 && discountLocalRaw !== 0) {
+  if (discountLocalRaw !== 0 && (shouldForceLive || discountBrlRaw === 0)) {
     if (cur === 'BRL') {
       discountBrlRaw = discountLocalRaw;
     } else if (Number.isFinite(ex) && ex > 0) {

@@ -32,6 +32,16 @@ function formatTimeBR(timeStr?: string): string {
    return `${timeStr.slice(0, 2)}:${timeStr.slice(2)}`;
 }
 
+function fmtLocalCurrency(amount: number, currency?: string): string {
+   const cur = String(currency || "EUR").toUpperCase().trim() || "EUR";
+   const numStr = amount.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+   if (cur === "EUR") return `€ ${numStr}`;
+   if (cur === "BRL") return `R$ ${numStr}`;
+   if (cur === "USD") return `US$ ${numStr}`;
+   if (cur === "GBP") return `£ ${numStr}`;
+   return `${cur} ${numStr}`;
+}
+
 type ReportTab = "operational" | "financial";
 
 function getPaymentBadgeInfo(res: any, metrics: any) {
@@ -181,6 +191,14 @@ export default function PainelRelatorios() {
 
    const totalActiveBRL = targetReservations.reduce((sum, r) => sum + r.metrics.amountBRL, 0);
    const totalActiveEUR = targetReservations.reduce((sum, r) => sum + r.metrics.amountEUR, 0);
+   const totalsByCurrency = targetReservations.reduce<Record<string, { total: number; count: number }>>((acc, r) => {
+      const cur = (r.metrics.currencyLocal || "EUR").toUpperCase();
+      if (!acc[cur]) acc[cur] = { total: 0, count: 0 };
+      acc[cur].total += r.metrics.amountEUR || 0;
+      acc[cur].count += 1;
+      return acc;
+   }, {});
+   const currencyTotalsEntries = Object.entries(totalsByCurrency).sort((a, b) => b[1].total - a[1].total);
    const totalActiveDays = targetReservations.reduce((sum, r) => sum + r.metrics.days, 0);
 
    const totalActivePixBRL = targetReservations
@@ -408,18 +426,41 @@ export default function PainelRelatorios() {
                </div>
             </div>
 
-            {/* Card 3: Receita Estimada (EUR) */}
+            {/* Card 3: Totais por Moeda Local */}
             <div className="bg-gray-900 border border-blue-900/40 rounded-xl p-4">
                <div className="flex items-center justify-between">
-                  <p className="text-[10px] font-bold text-blue-400 uppercase tracking-wide">Net Ativo (EUR)</p>
-                  <span className="text-[9px] font-semibold bg-blue-500/20 text-blue-300 px-1.5 py-0.5 rounded">Estimado</span>
+                  <p className="text-[10px] font-bold text-blue-400 uppercase tracking-wide">
+                     {currencyTotalsEntries.length === 1
+                        ? `Total Moeda Local (${currencyTotalsEntries[0][0]})`
+                        : "Total por Moeda Local"}
+                  </p>
+                  <span className="text-[9px] font-semibold bg-blue-500/20 text-blue-300 px-1.5 py-0.5 rounded">Moeda XRS</span>
                </div>
-               <p className="text-2xl font-black text-blue-400 mt-1">
-                  € {totalActiveEUR.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-               </p>
-               <p className="text-[10px] text-gray-500 mt-1">
-                  Ticket Médio: € {targetReservations.length > 0 ? (totalActiveEUR / targetReservations.length).toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "0,00"}
-               </p>
+               {currencyTotalsEntries.length === 0 ? (
+                  <p className="text-2xl font-black text-blue-400 mt-1">—</p>
+               ) : currencyTotalsEntries.length === 1 ? (
+                  <>
+                     <p className="text-2xl font-black text-blue-400 mt-1">
+                        {fmtLocalCurrency(currencyTotalsEntries[0][1].total, currencyTotalsEntries[0][0])}
+                     </p>
+                     <p className="text-[10px] text-gray-500 mt-1">
+                        Ticket Médio: {fmtLocalCurrency(currencyTotalsEntries[0][1].total / Math.max(1, currencyTotalsEntries[0][1].count), currencyTotalsEntries[0][0])}
+                     </p>
+                  </>
+               ) : (
+                  <div className="mt-1.5 space-y-0.5">
+                     <p className="text-lg font-black text-blue-400">
+                        {fmtLocalCurrency(currencyTotalsEntries[0][1].total, currencyTotalsEntries[0][0])}
+                     </p>
+                     <div className="text-[10px] text-gray-400 leading-tight">
+                        {currencyTotalsEntries.slice(1, 4).map(([cur, info]) => (
+                           <span key={cur} className="mr-2 inline-block">
+                              {fmtLocalCurrency(info.total, cur)}
+                           </span>
+                        ))}
+                     </div>
+                  </div>
+               )}
             </div>
 
             {/* Card 4: Operacional Ativas & CO */}
@@ -602,7 +643,7 @@ export default function PainelRelatorios() {
                            <th className="px-3 py-3 text-[10px] font-bold text-gray-400 uppercase">Reserva</th>
                            <th className="px-3 py-3 text-[10px] font-bold text-gray-400 uppercase">Retirada</th>
                            <th className="px-3 py-3 text-[10px] font-bold text-gray-400 uppercase">Devolução</th>
-                           <th className="px-3 py-3 text-[10px] font-bold text-gray-400 uppercase text-right">Net (EUR)</th>
+                           <th className="px-3 py-3 text-[10px] font-bold text-gray-400 uppercase text-right">Moeda Local</th>
                            <th className="px-3 py-3 text-[10px] font-bold text-gray-400 uppercase text-right">Total (BRL)</th>
                            <th className="px-3 py-3 text-[10px] font-bold text-gray-400 uppercase">Pagamento</th>
                            <th className="px-3 py-3 text-[10px] font-bold text-gray-400 uppercase">Câmbio</th>
@@ -648,9 +689,9 @@ export default function PainelRelatorios() {
                                  </td>
                                  <td className="px-3 py-3 text-[10px] font-bold text-right">
                                     {metrics.isCancelled ? (
-                                       <span className="text-red-400 line-through">€ {metrics.amountEUR.toFixed(2)}</span>
+                                       <span className="text-red-400 line-through">{fmtLocalCurrency(metrics.amountEUR, metrics.currencyLocal)}</span>
                                     ) : metrics.amountEUR > 0 ? (
-                                       <span className="text-blue-400">€ {metrics.amountEUR.toFixed(2)}</span>
+                                       <span className="text-blue-400">{fmtLocalCurrency(metrics.amountEUR, metrics.currencyLocal)}</span>
                                     ) : (
                                        <span className="text-gray-600">—</span>
                                     )}
@@ -711,7 +752,15 @@ export default function PainelRelatorios() {
                                  TOTAL {isPendingPixFilter ? "PENDENTE" : isCancelledFilter ? "CANCELADO" : "ATIVO / CONFIRMADO"} ({targetReservations.length} reservas)
                               </td>
                               <td className="px-3 py-3 text-xs text-right font-black text-blue-400">
-                                 € {totalActiveEUR.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                 {currencyTotalsEntries.length === 0 ? (
+                                    "—"
+                                 ) : (
+                                    <div className="space-y-0.5">
+                                       {currencyTotalsEntries.slice(0, 4).map(([cur, info]) => (
+                                          <div key={cur}>{fmtLocalCurrency(info.total, cur)}</div>
+                                       ))}
+                                    </div>
+                                 )}
                               </td>
                               <td className="px-3 py-3 text-xs text-right font-black">
                                  <div className="text-emerald-400">

@@ -7,7 +7,10 @@ import {
   toPrismaXrsNetData,
   computeRealMarkupAudit,
   computeNoMarkupItemsBrlFromChargeLines,
+  convertLocalOrBrl,
 } from '../src/lib/commissions/xrsNetExtractor.ts';
+import { resolveLiveRateToBrl } from '../src/lib/commissions/liveExchangeRates.ts';
+import { computeReservationMetrics } from '../src/lib/europcar/reservationMetrics.ts';
 
 const XML_1209163275 = `<?xml version="1.0" encoding="UTF-8"?>
 <message>
@@ -407,4 +410,138 @@ test('Comissão Europcar Brasil POA — 10% somente sobre Basic Rental (00001) n
   });
   assert.equal(eto.eligibleForCommission, false);
   assert.equal(eto.europcarPoaCommissionBrl, 0);
+});
+
+test('Câmbio atual (ao vivo) recalcula ZAR e EUR sem usar câmbio congelado', async () => {
+  // Reserva em ZAR originalmente emitida a 0.331, recalculada com câmbio atual 0.35
+  const displayZar = computeDisplayMetricsFromDb(
+    {
+      netAmount: 1000,
+      netCurrency: 'ZAR',
+      markupAmount: 200,
+      exchangeRate: 0.331,
+      totalAmount: 1200,
+      totalAmountBrl: 397.2,
+      xrsQuoteBreakdown: {
+        quoteRaw: {
+          xrsBasePrice: '1000.00',
+          totalRateEstimate: '1200.00',
+          totalRateEstimateInBookingCurrency: '397.20',
+          currency: 'ZAR',
+          exchangeRate: '0.331',
+        },
+      },
+    },
+    { liveExchangeRate: 0.35 }
+  );
+  assert.equal(displayZar.exchangeRate, 0.35);
+  assert.equal(displayZar.netBrl, 350.0);
+  assert.equal(displayZar.markupBrl, 70.0);
+  assert.equal(displayZar.totalBrl, 420.0);
+
+  // Reserva real 1209163275 em EUR recalculada com câmbio atual 6.50 (sobrescrevendo 6.412)
+  const extracted = await extractXrsNetFromXml(XML_1209163275, '1209163275', 'LOG_XRS');
+  assert.ok(extracted);
+  const displayLiveEur = computeDisplayMetricsFromDb(toPrismaXrsNetData(extracted), { liveExchangeRate: 6.5 });
+  assert.equal(displayLiveEur.exchangeRate, 6.5);
+  assert.equal(displayLiveEur.netBrl, 1380.54);
+  assert.equal(displayLiveEur.markupBrl, 342.1);
+  assert.equal(displayLiveEur.totalBrl, 1722.63);
+});
+
+test('Comissão POA 10% e itens 0% usam câmbio atual quando useLiveExchangeRate=true', () => {
+  const poaChargeLinesZar = [
+    {
+      chrgTy: '00001',
+      auxK: '',
+      chrgTyDesc: 'Basic Rental',
+      chrgPct: null,
+      price: 2000,
+      priceInBookingCurrency: 662, // valor congelado em 0.331
+      payerSide: 'counter',
+      businessAccount: null,
+      dvrName: 'AUGUSTO',
+    },
+    {
+      chrgTy: '00700',
+      auxK: '',
+      chrgTyDesc: 'Snow Chains',
+      chrgPct: null,
+      price: 100,
+      priceInBookingCurrency: 33.1,
+      payerSide: 'counter',
+      businessAccount: null,
+      dvrName: 'AUGUSTO',
+    },
+  ];
+
+  const poaLive = computeEuropcarPoaCommissionFromChargeLines({
+    isPoa: true,
+    status: 'CONFIRMED_NON_PREPAID',
+    operationalStatus: 'S',
+    chargeLines: poaChargeLinesZar,
+    exchangeRate: 0.35,
+    currency: 'ZAR',
+    useLiveExchangeRate: true,
+  });
+  // 2000 * 0.35 = 700.00 BRL -> 10% = 70.00 BRL
+  assert.equal(poaLive.basicRentalBrl, 700);
+  assert.equal(poaLive.europcarPoaCommissionBrl, 70);
+
+  const noMarkupLive = computeNoMarkupItemsBrlFromChargeLines(poaChargeLinesZar, false, {
+    liveExchangeRate: 0.35,
+    currency: 'ZAR',
+  });
+  assert.equal(noMarkupLive, 35);
+
+  assert.equal(convertLocalOrBrl(100, 33.1, 'ZAR', 0.35), 35);
+  assert.equal(convertLocalOrBrl(100, 100, 'BRL', 6.5), 100);
+});
+
+test('resolveLiveRateToBrl resolve BRL=1, moedas ao vivo e fallback', () => {
+  const snap = {
+    baseCurrency: 'BRL',
+    ratesToBrl: { BRL: 1, ZAR: 0.35, EUR: 6.5 },
+    source: 'OPEN_ER_API',
+    updatedAt: '2026-12-14T19:00:00.000Z',
+  };
+  assert.deepEqual(resolveLiveRateToBrl('BRL', snap, 1), { rate: 1, isLive: true });
+  assert.deepEqual(resolveLiveRateToBrl('ZAR', snap, 0.331), { rate: 0.35, isLive: true });
+  assert.deepEqual(resolveLiveRateToBrl('MXN', snap, 0.29), { rate: 0.29, isLive: false });
+});
+
+test('computeReservationMetrics não multiplica rentalPriceInBookingCurrencyAI por exchangeRate em ONEWAY ZAR', () => {
+  const res = {
+    status: 'CONFIRMED_NON_PREPAID',
+    operationalStatus: 'S',
+    amountInCents: 0,
+  };
+  const cd = {
+    paymentMethod: 'BALCAO',
+    booking: {
+      pickupStation: 'CPT01',
+      returnStation: 'JNB01',
+      car: {
+        currency: 'ZAR',
+        exchangeRate: '0.331',
+        totalRateEstimate: '5000.00',
+        totalRateEstimateInBookingCurrency: '1655.00',
+      },
+      quoteInsurances: [
+        {
+          code: 'ONEWAY',
+          descr: 'One Way Fee',
+          type: 'M',
+          price: '1648.61',
+          rentalPriceAI: '1648.61',
+          rentalPriceInBookingCurrencyAI: '545.69',
+        },
+      ],
+    },
+  };
+  const m = computeReservationMetrics(res, cd);
+  assert.equal(m.currencyLocal, 'ZAR');
+  assert.equal(m.isOneWay, true);
+  assert.equal(m.oneWayFeeBRL, 545.69);
+  assert.equal(m.oneWayFeeEUR, 1648.61);
 });

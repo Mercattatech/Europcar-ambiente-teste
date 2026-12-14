@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 
 type PaymentFilter = "ALL" | "ONLINE" | "CREDIT_CARD" | "PIX" | "BALCAO" | "PIX_PENDING";
 type CheckoutFilter = "ALL" | "CHECKED_OUT" | "NOT_CHECKED_OUT";
@@ -99,6 +99,8 @@ interface ReservationRow {
   originalXrsLocal: number | null;
   netCurrency: string | null;
   exchangeRate: number | null;
+  exchangeRateIsLive?: boolean;
+  xmlExchangeRate?: number | null;
   markupBaseBrl: number | null;
   noMarkupItemsBrl: number;
   clientTotalBrl: number | null;
@@ -216,6 +218,14 @@ export default function PainelComissoesXrsPage() {
   const [netStatusFilter, setNetStatusFilter] = useState<NetStatusFilter>("ALL");
   const [auditFilter, setAuditFilter] = useState<AuditFilter>("ALL");
   const [searchText, setSearchText] = useState<string>("");
+  const [debouncedSearch, setDebouncedSearch] = useState<string>("");
+  const [exchangeRatesInfo, setExchangeRatesInfo] = useState<{
+    source: string;
+    updatedAt: string;
+    ratesToBrl: Record<string, number | null>;
+  } | null>(null);
+  const [refreshingRates, setRefreshingRates] = useState<boolean>(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // Paginação
   const [page, setPage] = useState<number>(1);
@@ -244,6 +254,13 @@ export default function PainelComissoesXrsPage() {
   const [backfillMsg, setBackfillMsg] = useState<string>("");
   const stopBackfillRef = useRef<boolean>(false);
 
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(searchText);
+    }, 350);
+    return () => clearTimeout(t);
+  }, [searchText]);
+
   const buildFilterParams = useCallback(() => {
     const params = new URLSearchParams();
     params.set("dateField", dateField);
@@ -255,7 +272,7 @@ export default function PainelComissoesXrsPage() {
     if (statusFilter) params.set("status", statusFilter);
     if (netStatusFilter !== "ALL") params.set("netStatus", netStatusFilter);
     if (auditFilter !== "ALL") params.set("audit", auditFilter);
-    if (searchText.trim()) params.set("q", searchText.trim());
+    if (debouncedSearch.trim()) params.set("q", debouncedSearch.trim());
     return params;
   }, [
     dateField,
@@ -267,7 +284,7 @@ export default function PainelComissoesXrsPage() {
     statusFilter,
     netStatusFilter,
     auditFilter,
-    searchText,
+    debouncedSearch,
   ]);
 
   const fetchBackfillStatus = useCallback(async () => {
@@ -282,15 +299,23 @@ export default function PainelComissoesXrsPage() {
     }
   }, []);
 
-  const fetchReport = useCallback(async () => {
+  const fetchReport = useCallback(async (forceRefreshRates = false) => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    abortControllerRef.current = ctrl;
+
     setLoading(true);
+    if (forceRefreshRates) setRefreshingRates(true);
     setError("");
     try {
       const params = buildFilterParams();
       params.set("page", String(page));
       params.set("pageSize", String(pageSize));
+      if (forceRefreshRates) params.set("refreshRates", "1");
 
-      const res = await fetch(`/api/admin/comissoes-xrs?${params.toString()}`);
+      const res = await fetch(`/api/admin/comissoes-xrs?${params.toString()}`, { signal: ctrl.signal });
       if (!res.ok) {
         const errData = await res.json().catch(() => null);
         setError(errData?.error || `Erro HTTP ${res.status} ao carregar relatório`);
@@ -305,22 +330,60 @@ export default function PainelComissoesXrsPage() {
         setRate(Number(d.rate || 0));
         setTotals(d.totals || null);
         setTotalRecordsInDb(Number(d.totalRecordsInDb || 0));
+        if (d.exchangeRates) setExchangeRatesInfo(d.exchangeRates);
         if (d.pagination) setPagination(d.pagination);
       }
-    } catch {
+    } catch (err: any) {
+      if (err?.name === "AbortError") return;
       setError("Erro de conexão com o servidor");
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === ctrl) {
+        setLoading(false);
+        setRefreshingRates(false);
+      }
     }
   }, [buildFilterParams, page, pageSize]);
 
-  useEffect(() => {
-    setPage(1);
-  }, [dateField, startDate, endDate, stationFilter, paymentFilter, checkoutFilter, statusFilter, netStatusFilter, auditFilter, searchText]);
+  const filterKey = useMemo(
+    () =>
+      [
+        dateField,
+        startDate,
+        endDate,
+        stationFilter,
+        paymentFilter,
+        checkoutFilter,
+        statusFilter,
+        netStatusFilter,
+        auditFilter,
+        debouncedSearch,
+      ].join("|"),
+    [
+      dateField,
+      startDate,
+      endDate,
+      stationFilter,
+      paymentFilter,
+      checkoutFilter,
+      statusFilter,
+      netStatusFilter,
+      auditFilter,
+      debouncedSearch,
+    ]
+  );
+
+  const prevFilterKeyRef = useRef<string>(filterKey);
 
   useEffect(() => {
-    fetchReport();
-  }, [fetchReport]);
+    if (prevFilterKeyRef.current !== filterKey) {
+      prevFilterKeyRef.current = filterKey;
+      if (page !== 1) {
+        setPage(1);
+        return;
+      }
+    }
+    fetchReport(false);
+  }, [filterKey, page, fetchReport]);
 
   useEffect(() => {
     fetchBackfillStatus();
@@ -537,9 +600,9 @@ export default function PainelComissoesXrsPage() {
         </div>
       </div>
 
-      {/* Progresso do Backfill + Resumo do Banco */}
-      {(backfillMsg || backfillCounts) && (
-        <div className="bg-gray-900/90 border border-gray-800 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+      {/* Câmbio Atual Ao Vivo + Progresso do Backfill */}
+      <div className="bg-gray-900/90 border border-gray-800 rounded-xl px-4 py-3 space-y-2 text-xs">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div className="flex flex-wrap items-center gap-3 text-gray-300">
             <span>
               Base total: <strong className="text-white">{totalRecordsInDb}</strong> reservas
@@ -563,7 +626,49 @@ export default function PainelComissoesXrsPage() {
           </div>
           {backfillMsg && <div className="text-emerald-300 font-medium">{backfillMsg}</div>}
         </div>
-      )}
+
+        <div className="pt-2 border-t border-gray-800/80 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-gray-300">
+            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+              Câmbio Atual (Ao Vivo)
+            </span>
+            {exchangeRatesInfo?.ratesToBrl ? (
+              <>
+                {(['EUR', 'USD', 'GBP', 'CHF', 'ZAR'] as const).map((code) => {
+                  const val = exchangeRatesInfo.ratesToBrl[code];
+                  if (!val) return null;
+                  return (
+                    <span key={code}>
+                      <span className="text-gray-400">{code}:</span>{" "}
+                      <strong className="text-white">R$ {Number(val).toFixed(4)}</strong>
+                    </span>
+                  );
+                })}
+                <span className="text-gray-500">
+                  Fonte: {exchangeRatesInfo.source} ·{" "}
+                  {exchangeRatesInfo.updatedAt
+                    ? new Date(exchangeRatesInfo.updatedAt).toLocaleTimeString("pt-BR", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })
+                    : ""}
+                </span>
+              </>
+            ) : (
+              <span className="text-gray-500">Carregando cotações...</span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => fetchReport(true)}
+            disabled={loading || refreshingRates}
+            className="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-50 border border-gray-700 text-[11px] text-emerald-300 font-medium cursor-pointer"
+          >
+            {refreshingRates ? "Atualizando câmbio..." : "↻ Atualizar câmbio"}
+          </button>
+        </div>
+      </div>
 
       {/* Barra de Filtros */}
       <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 space-y-4">
@@ -811,7 +916,7 @@ export default function PainelComissoesXrsPage() {
         <div className="bg-red-950/50 border border-red-700 text-red-200 px-4 py-3 rounded-xl text-sm flex items-center justify-between gap-3">
           <span>{error}</span>
           <button
-            onClick={fetchReport}
+            onClick={() => fetchReport(false)}
             className="px-3 py-1 rounded bg-red-700 hover:bg-red-600 text-white text-xs font-semibold cursor-pointer"
           >
             Tentar novamente
@@ -1212,10 +1317,15 @@ export default function PainelComissoesXrsPage() {
                         <td className="py-3 px-3 min-w-[220px]">
                           <div className="space-y-1 text-[11px] text-gray-300">
                             <div>
-                              Câmbio:{" "}
-                              <strong className="text-white">
+                              Câmbio Atual:{" "}
+                              <strong className={r.exchangeRateIsLive ? "text-emerald-300" : "text-white"}>
                                 {r.exchangeRate !== null ? r.exchangeRate.toFixed(4) : "—"}
-                              </strong>{" "}
+                              </strong>
+                              {r.xmlExchangeRate && r.exchangeRateIsLive && Math.abs(r.xmlExchangeRate - (r.exchangeRate ?? 0)) > 0.0005 && (
+                                <span className="text-[10px] text-gray-500 ml-1" title="Câmbio original gravado no XML na data da emissão">
+                                  (XML {r.xmlExchangeRate.toFixed(4)})
+                                </span>
+                              )}{" "}
                               · Opc. O:{" "}
                               <strong className="text-amber-300">{fmtBrl(r.optionalTotalBrl)}</strong>
                             </div>
@@ -1333,9 +1443,12 @@ export default function PainelComissoesXrsPage() {
                                       </div>
                                     </div>
                                     <div className="bg-gray-950 rounded p-2">
-                                      <div className="text-gray-400">exchangeRate (congelado)</div>
+                                      <div className="text-gray-400">exchangeRate (XML / Atual)</div>
                                       <div className="font-semibold text-gray-200">
-                                        {r.xrsBreakdown.quoteRaw?.exchangeRate || "—"}
+                                        {r.xmlExchangeRate ?? r.xrsBreakdown.quoteRaw?.exchangeRate ?? "—"} →{" "}
+                                        <span className="text-emerald-300">
+                                          {r.exchangeRate !== null ? r.exchangeRate.toFixed(4) : "—"}
+                                        </span>
                                       </div>
                                     </div>
                                     <div className="bg-gray-950 rounded p-2">
