@@ -3,6 +3,7 @@ import prisma from '@/lib/prisma';
 import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
 import { getLiveExchangeRates, resolveLiveRateToBrl } from '@/lib/commissions/liveExchangeRates';
 import {
+  computeBasicRentalMarkupAndCommission,
   computeDisplayMetricsFromDb,
   computeEuropcarPoaCommissionFromChargeLines,
   computeNoMarkupItemsBrlFromChargeLines,
@@ -492,6 +493,15 @@ export async function executeMovimentacoesMcpTool(
           useLiveExchangeRate: liveRateInfo.isLive,
         });
 
+        const brCalc = computeBasicRentalMarkupAndCommission({
+          isPoa,
+          tipoPagamento,
+          status: row.status,
+          basicRentalBrl: poaCom.basicRentalBrl,
+          adminMarkupPercent,
+          commissionRate: rate,
+        });
+
         return {
           resNumber: row.resNumber,
           merchantOrderId: row.merchantOrderId,
@@ -518,6 +528,12 @@ export async function executeMovimentacoesMcpTool(
           europcarPoaEligible: poaCom.eligibleForCommission,
           europcarPoaComissaoBrl: poaCom.europcarPoaCommissionBrl,
           ...audit,
+          markupBaseBrl: brCalc.baseMarkupBrl,
+          markupRealBrl: brCalc.markupRealBrl,
+          markupRealPercent: brCalc.markupSetadoPercent,
+          adminMarkupPercent: brCalc.markupSetadoPercent,
+          baseComissaoBrl: brCalc.baseComissaoBrl,
+          comissaoBrl: brCalc.comissaoBrl,
         };
       });
 

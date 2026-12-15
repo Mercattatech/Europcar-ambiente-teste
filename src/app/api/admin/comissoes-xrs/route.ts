@@ -6,6 +6,7 @@ import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
 import { getCachedXrsRows, setCachedXrsRows } from '@/lib/commissions/commissionsCache';
 import { getLiveExchangeRates, resolveLiveRateToBrl } from '@/lib/commissions/liveExchangeRates';
 import {
+  computeBasicRentalMarkupAndCommission,
   computeDisplayMetricsFromDb,
   computeEuropcarPoaCommissionFromChargeLines,
   computeNoMarkupItemsBrlFromChargeLines,
@@ -99,6 +100,7 @@ interface ProjectedRow {
   sobrenome: string | null;
   email: string | null;
   pickupStation: string | null;
+  stationCountry: string | null;
   returnStation: string | null;
   pickupDate: string | null;
   returnDate: string | null;
@@ -195,6 +197,7 @@ async function fetchProjectedRows(
         cd->>'sobrenome' AS "sobrenome",
         cd->>'email' AS "email",
         cd#>>'{booking,pickupStation}' AS "pickupStation",
+        cd#>>'{booking,stationCountry}' AS "stationCountry",
         cd#>>'{booking,returnStation}' AS "returnStation",
         cd#>>'{booking,pickupDate}' AS "pickupDate",
         cd#>>'{booking,returnDate}' AS "returnDate",
@@ -291,6 +294,7 @@ async function fetchProjectedRows(
         sobrenome: parsed?.sobrenome ? String(parsed.sobrenome) : null,
         email: parsed?.email ? String(parsed.email) : null,
         pickupStation: booking?.pickupStation ? String(booking.pickupStation) : null,
+        stationCountry: booking?.stationCountry ? String(booking.stationCountry) : null,
         returnStation: booking?.returnStation ? String(booking.returnStation) : null,
         pickupDate: booking?.pickupDate ? String(booking.pickupDate) : null,
         returnDate: booking?.returnDate ? String(booking.returnDate) : null,
@@ -352,8 +356,18 @@ export async function GET(request: Request) {
 
     const hasSqlCreatedAtFilter = dateField === 'createdAt' && Boolean(startDate || endDate);
 
-    const [rateCfg, projectedRows, couponUsages, liveRates, totalInDbAll] = await Promise.all([
-      prisma.contentBlock.findUnique({ where: { key: 'COMMISSION_RATE' } }),
+    const MARGIN_CONFIG_KEYS = [
+      'COMMISSION_RATE',
+      'eto_margin_percent',
+      'eto_zero_excess_margin_percent',
+      'eto_margin_percent_PT',
+      'eto_margin_percent_IT',
+      'eto_zero_excess_margin_percent_PT',
+      'eto_zero_excess_margin_percent_IT',
+    ];
+
+    const [configRows, projectedRows, couponUsages, liveRates, totalInDbAll] = await Promise.all([
+      prisma.contentBlock.findMany({ where: { key: { in: MARGIN_CONFIG_KEYS } } }).catch(() => []),
       fetchProjectedRows(startDate, endDate, dateField),
       prisma.couponUsage.findMany({
         where: { resNumber: { not: null }, status: { notIn: ['CANCELLED', 'REFUNDED'] } },
@@ -363,7 +377,31 @@ export async function GET(request: Request) {
       hasSqlCreatedAtFilter ? prisma.localReservation.count().catch(() => null) : Promise.resolve(null),
     ]);
 
-    const rate = rateCfg?.value_ptBR ? parseFloat(rateCfg.value_ptBR) || 0 : 0;
+    const cfgMap = new Map<string, number>();
+    for (const c of configRows) {
+      const n = c?.value_ptBR ? parseFloat(String(c.value_ptBR).replace(',', '.')) : NaN;
+      if (Number.isFinite(n) && n >= 0) cfgMap.set(c.key, n);
+    }
+
+    const savedRate = cfgMap.get('COMMISSION_RATE') ?? 0;
+    const rawRateOverride = searchParams.get('commissionRate');
+    const parsedRateOverride = rawRateOverride !== null ? parseFloat(rawRateOverride.replace(',', '.')) : NaN;
+    const rate = Number.isFinite(parsedRateOverride) && parsedRateOverride >= 0 ? parsedRateOverride : savedRate;
+
+    const resolveFallbackAdminMarkup = (isZeroExcessFlag: boolean, country: string | null): number | null => {
+      const c = (country || '').toUpperCase().trim();
+      if (c === 'PT' || c === 'IT') {
+        const ck = isZeroExcessFlag ? `eto_zero_excess_margin_percent_${c}` : `eto_margin_percent_${c}`;
+        if (cfgMap.has(ck)) return cfgMap.get(ck)!;
+      }
+      if (isZeroExcessFlag && cfgMap.has('eto_zero_excess_margin_percent')) {
+        return cfgMap.get('eto_zero_excess_margin_percent')!;
+      }
+      if (cfgMap.has('eto_margin_percent')) {
+        return cfgMap.get('eto_margin_percent')!;
+      }
+      return null;
+    };
     const couponByRes = new Map<string, number>();
     for (const u of couponUsages) {
       if (u.resNumber) couponByRes.set(String(u.resNumber).trim(), Number(u.discountAmount || 0));
@@ -461,7 +499,10 @@ export async function GET(request: Request) {
         currency: netCurrency,
       });
 
-      const adminMarkupPercent = isPoa ? 0 : numOrNull(row.adminMarkupPercent);
+      const savedAdminMarkup = numOrNull(row.adminMarkupPercent);
+      const adminMarkupPercent = isPoa
+        ? 0
+        : (savedAdminMarkup ?? resolveFallbackAdminMarkup(isZeroExcess, row.stationCountry));
       const couponCode = row.couponCode ? String(row.couponCode).toUpperCase() : null;
       const couponFromUsage = row.resNumber ? couponByRes.get(String(row.resNumber).trim()) : undefined;
       const couponDiscountBrl = round2(Math.max(0, couponFromUsage ?? (numOrNull(row.couponDiscountBrl) || 0)));
@@ -480,8 +521,6 @@ export async function GET(request: Request) {
         couponDiscountBrl,
       });
 
-      const geraComissao = (tipoPagamento === 'CREDIT_CARD' || tipoPagamento === 'PIX') && row.status !== 'CANCELLED';
-
       const poaCom = computeEuropcarPoaCommissionFromChargeLines({
         isPoa,
         status: row.status,
@@ -491,6 +530,17 @@ export async function GET(request: Request) {
         currency: netCurrency,
         useLiveExchangeRate: liveRateInfo.isLive,
       });
+
+      const brCalc = computeBasicRentalMarkupAndCommission({
+        isPoa,
+        tipoPagamento,
+        status: row.status,
+        basicRentalBrl: poaCom.basicRentalBrl,
+        adminMarkupPercent,
+        commissionRate: rate,
+      });
+
+      const geraComissao = brCalc.geraComissao;
 
       const customerName = `${row.nome || ''} ${row.sobrenome || ''}`.trim() || '—';
       const customerEmail = row.email ? String(row.email) : '';
@@ -542,22 +592,22 @@ export async function GET(request: Request) {
         exchangeRate,
         exchangeRateIsLive: liveRateInfo.isLive,
         xmlExchangeRate,
-        markupBaseBrl: audit.markupBaseBrl,
+        markupBaseBrl: brCalc.baseMarkupBrl,
         noMarkupItemsBrl: audit.noMarkupItemsBrl,
         clientTotalBrl: audit.clientTotalBrl,
-        markupRealBrl: audit.markupRealBrl,
-        markupBeforeCouponBrl: audit.markupBeforeCouponBrl,
-        markupRealPercent: audit.markupRealPercent,
-        markupBeforeCouponPercent: audit.markupBeforeCouponPercent,
-        adminMarkupPercent: audit.adminMarkupPercent,
-        expectedMarkupBrl: audit.expectedMarkupBrl,
-        diffPercentPoints: audit.diffPercentPoints,
-        auditStatus: audit.auditStatus,
-        divergenceReasonCode: audit.divergenceReasonCode,
-        divergenceShortLabel: audit.divergenceShortLabel,
-        divergenceExplanation: audit.divergenceExplanation,
-        baseComissaoBrl: audit.baseComissaoBrl,
-        comissaoBrl: audit.comissaoBrl,
+        markupRealBrl: brCalc.markupRealBrl,
+        markupBeforeCouponBrl: brCalc.markupRealBrl,
+        markupRealPercent: brCalc.markupSetadoPercent,
+        markupBeforeCouponPercent: brCalc.markupSetadoPercent,
+        adminMarkupPercent: brCalc.markupSetadoPercent,
+        expectedMarkupBrl: brCalc.markupRealBrl,
+        diffPercentPoints: brCalc.markupSetadoPercent !== null ? 0 : null,
+        auditStatus: isPoa ? 'POA_NO_MARKUP' : brCalc.markupSetadoPercent !== null ? 'MATCH' : 'NO_ADMIN_RECORD',
+        divergenceReasonCode: 'NONE',
+        divergenceShortLabel: null,
+        divergenceExplanation: null,
+        baseComissaoBrl: brCalc.baseComissaoBrl,
+        comissaoBrl: brCalc.comissaoBrl,
         hasBasicRental: poaCom.hasBasicRental,
         basicRentalLocal: poaCom.basicRentalLocal,
         basicRentalBrl: poaCom.basicRentalBrl,
@@ -651,11 +701,6 @@ export async function GET(request: Request) {
       if (r.hasNet) {
         withNetCount += 1;
         totalOriginalXrsBrl += r.originalXrsBrl || 0;
-        if (!r.isPoa) {
-          totalMarkupBaseBrl += r.markupBaseBrl || 0;
-          totalMarkupRealBrl += r.markupRealBrl || 0;
-          totalBaseComissaoBrl += r.baseComissaoBrl || 0;
-        }
       } else {
         unavailableNetCount += 1;
       }
@@ -673,6 +718,9 @@ export async function GET(request: Request) {
         }
       } else {
         etoCount += 1;
+        if (r.markupBaseBrl !== null) totalMarkupBaseBrl += r.markupBaseBrl;
+        if (r.markupRealBrl !== null) totalMarkupRealBrl += r.markupRealBrl;
+        totalBaseComissaoBrl += r.baseComissaoBrl || 0;
       }
 
       if (r.auditStatus === 'MATCH') matchCount += 1;
@@ -843,19 +891,14 @@ export async function GET(request: Request) {
         'Valor Original XRS (Moeda Origem)',
         'Valor Original XRS (BRL)',
         'Itens 0% Margem (BRL)',
-        'Base onde Markup Aplicou (BRL)',
+        'Base onde Markup Aplicou - Basic Rental 00001 (BRL)',
         'Valor Cobrado Cliente c/ Markup (BRL)',
         'Cobrado Cielo Online (BRL)',
         'A Pagar Balcao XRS (BRL)',
         'Online XRS PayerList (BRL)',
         'Desconto Cupom (BRL)',
-        'Markup Real Aplicado (BRL)',
-        '% Markup Real Aplicado',
-        '% Markup Pre-Cupom',
-        '% Setado Admin',
-        'Diferenca p.p.',
-        'Auditoria Markup',
-        'Motivo Divergencia',
+        'Markup Real - Basic Rental x % Setado (BRL)',
+        '% Markup Setado',
         'Base Comissao (BRL)',
         `Comissao (${rate}%) BRL`,
         'Basic Rental 00001 (Moeda Origem)',
@@ -898,12 +941,7 @@ export async function GET(request: Request) {
             r.onlineDueBrl != null ? r.onlineDueBrl.toFixed(2).replace('.', ',') : '',
             r.couponDiscountBrl.toFixed(2).replace('.', ','),
             r.markupRealBrl !== null ? r.markupRealBrl.toFixed(2).replace('.', ',') : '—',
-            r.markupRealPercent !== null ? r.markupRealPercent.toFixed(2).replace('.', ',') + '%' : '—',
-            r.markupBeforeCouponPercent !== null ? r.markupBeforeCouponPercent.toFixed(2).replace('.', ',') + '%' : '—',
             r.adminMarkupPercent !== null ? r.adminMarkupPercent.toFixed(2).replace('.', ',') + '%' : '—',
-            r.diffPercentPoints !== null ? r.diffPercentPoints.toFixed(2).replace('.', ',') : '',
-            r.auditStatus,
-            r.divergenceShortLabel || '',
             r.baseComissaoBrl !== null ? r.baseComissaoBrl.toFixed(2).replace('.', ',') : '—',
             r.comissaoBrl.toFixed(2).replace('.', ','),
             r.basicRentalLocal !== null ? r.basicRentalLocal.toFixed(2).replace('.', ',') : '—',
@@ -949,11 +987,6 @@ export async function GET(request: Request) {
           totals.totalCouponDiscountBrl.toFixed(2).replace('.', ','),
           totals.totalMarkupRealBrl.toFixed(2).replace('.', ','),
           totals.weightedMarkupPercent !== null ? totals.weightedMarkupPercent.toFixed(2).replace('.', ',') + '%' : '—',
-          '',
-          '',
-          '',
-          `${totals.matchCount} batem / ${totals.divergentCount} divergem`,
-          '',
           totals.totalBaseComissaoBrl.toFixed(2).replace('.', ','),
           totals.totalComissaoBrl.toFixed(2).replace('.', ','),
           '',

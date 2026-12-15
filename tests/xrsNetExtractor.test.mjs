@@ -6,6 +6,7 @@ import {
   computeEuropcarPoaCommissionFromChargeLines,
   toPrismaXrsNetData,
   computeRealMarkupAudit,
+  computeBasicRentalMarkupAndCommission,
   computeNoMarkupItemsBrlFromChargeLines,
   convertLocalOrBrl,
 } from '../src/lib/commissions/xrsNetExtractor.ts';
@@ -544,4 +545,84 @@ test('computeReservationMetrics não multiplica rentalPriceInBookingCurrencyAI p
   assert.equal(m.isOneWay, true);
   assert.equal(m.oneWayFeeBRL, 545.69);
   assert.equal(m.oneWayFeeEUR, 1648.61);
+});
+
+test('computeBasicRentalMarkupAndCommission calcula Basic Rental (00001) × % Setado e Comissão Editável (caso James Joab 1210047291)', () => {
+  const poaEtoLines = [
+    {
+      chrgTy: '00001',
+      auxK: '',
+      chrgTyDesc: 'Basic Rental',
+      chrgPct: null,
+      price: 163.04,
+      priceInBookingCurrency: 1116.71,
+      payerSide: 'online',
+      businessAccount: '73675595',
+      dvrName: null,
+    },
+    {
+      chrgTy: '00017',
+      auxK: '00017',
+      chrgTyDesc: 'One-Way Charge',
+      chrgPct: null,
+      price: 25.0,
+      priceInBookingCurrency: 171.23,
+      payerSide: 'counter',
+      businessAccount: null,
+      dvrName: 'James Joab',
+    },
+  ];
+
+  // Basic Rental CHF 163,04 convertido pelo câmbio atual 6,6626 = R$ 1.086,27
+  const poaCom = computeEuropcarPoaCommissionFromChargeLines({
+    isPoa: false,
+    status: 'CONFIRMED_PREPAID',
+    operationalStatus: 'S',
+    chargeLines: poaEtoLines,
+    exchangeRate: 6.6626,
+    currency: 'CHF',
+    useLiveExchangeRate: true,
+  });
+  assert.equal(poaCom.basicRentalLocal, 163.04);
+  assert.equal(poaCom.basicRentalBrl, 1086.27);
+
+  // Regra ETO: Base = Basic Rental (1086.27), Markup Real = Basic Rental * 25% (271.57), Comissão 7.5% = 20.37
+  const eto75 = computeBasicRentalMarkupAndCommission({
+    isPoa: false,
+    tipoPagamento: 'CREDIT_CARD',
+    status: 'CONFIRMED_PREPAID',
+    basicRentalBrl: poaCom.basicRentalBrl,
+    adminMarkupPercent: 25,
+    commissionRate: 7.5,
+  });
+  assert.equal(eto75.baseMarkupBrl, 1086.27);
+  assert.equal(eto75.markupSetadoPercent, 25);
+  assert.equal(eto75.markupRealBrl, 271.57);
+  assert.equal(eto75.baseComissaoBrl, 271.57);
+  assert.equal(eto75.comissaoBrl, 20.37);
+
+  // Recálculo com percentual editado para 10% -> R$ 27,16
+  const eto10 = computeBasicRentalMarkupAndCommission({
+    isPoa: false,
+    tipoPagamento: 'CREDIT_CARD',
+    status: 'CONFIRMED_PREPAID',
+    basicRentalBrl: poaCom.basicRentalBrl,
+    adminMarkupPercent: 25,
+    commissionRate: 10,
+  });
+  assert.equal(eto10.comissaoBrl, 27.16);
+
+  // Regra POA: exibe Basic Rental (432.00), mas Markup Real = 0, % Setado = 0, Comissão ETO = 0
+  const poaRes = computeBasicRentalMarkupAndCommission({
+    isPoa: true,
+    tipoPagamento: 'BALCAO',
+    status: 'CONFIRMED_NON_PREPAID',
+    basicRentalBrl: 432.0,
+    adminMarkupPercent: 25,
+    commissionRate: 7.5,
+  });
+  assert.equal(poaRes.baseMarkupBrl, 432.0);
+  assert.equal(poaRes.markupSetadoPercent, 0);
+  assert.equal(poaRes.markupRealBrl, 0);
+  assert.equal(poaRes.comissaoBrl, 0);
 });

@@ -978,3 +978,65 @@ export function computeRealMarkupAudit(params: RealMarkupAuditParams): RealMarku
     comissaoBrl,
   };
 }
+
+export interface BasicRentalMarkupParams {
+  isPoa: boolean;
+  tipoPagamento: 'CREDIT_CARD' | 'PIX' | 'BALCAO' | 'PIX_PENDING';
+  status: string;
+  basicRentalBrl: number | null;
+  adminMarkupPercent: number | null;
+  commissionRate: number;
+}
+
+export interface BasicRentalMarkupResult {
+  baseMarkupBrl: number | null;
+  markupSetadoPercent: number | null;
+  markupRealBrl: number | null;
+  geraComissao: boolean;
+  baseComissaoBrl: number;
+  comissaoBrl: number;
+}
+
+/**
+ * Calcula a base de markup (exclusivamente Basic Rental 00001 em BRL),
+ * o Markup Real (Basic Rental × % markup setado) e a Comissão (% editável × Markup Real).
+ */
+export function computeBasicRentalMarkupAndCommission(
+  params: BasicRentalMarkupParams
+): BasicRentalMarkupResult {
+  const { isPoa, tipoPagamento, status, basicRentalBrl, adminMarkupPercent, commissionRate } = params;
+
+  const cleanBasicRental =
+    basicRentalBrl !== null && basicRentalBrl !== undefined && Number.isFinite(Number(basicRentalBrl)) && Number(basicRentalBrl) >= 0
+      ? round2(Number(basicRentalBrl))
+      : null;
+
+  const markupSetadoPercent = isPoa
+    ? 0
+    : adminMarkupPercent !== null && adminMarkupPercent !== undefined && Number.isFinite(Number(adminMarkupPercent))
+      ? round2(Number(adminMarkupPercent))
+      : null;
+
+  let markupRealBrl: number | null = null;
+  if (isPoa) {
+    markupRealBrl = 0;
+  } else if (cleanBasicRental !== null && markupSetadoPercent !== null) {
+    markupRealBrl = round2(cleanBasicRental * (markupSetadoPercent / 100));
+  }
+
+  const geraComissao =
+    !isPoa && (tipoPagamento === 'CREDIT_CARD' || tipoPagamento === 'PIX') && status !== 'CANCELLED';
+
+  const cleanRate = Number.isFinite(Number(commissionRate)) && Number(commissionRate) >= 0 ? Number(commissionRate) : 0;
+  const baseComissaoBrl = geraComissao && markupRealBrl !== null ? Math.max(0, round2(markupRealBrl)) : 0;
+  const comissaoBrl = geraComissao && markupRealBrl !== null ? round2(baseComissaoBrl * (cleanRate / 100)) : 0;
+
+  return {
+    baseMarkupBrl: cleanBasicRental,
+    markupSetadoPercent,
+    markupRealBrl,
+    geraComissao,
+    baseComissaoBrl,
+    comissaoBrl,
+  };
+}

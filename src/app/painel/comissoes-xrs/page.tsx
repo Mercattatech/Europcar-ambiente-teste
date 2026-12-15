@@ -6,7 +6,7 @@ type PaymentFilter = "ALL" | "ONLINE" | "CREDIT_CARD" | "PIX" | "BALCAO" | "PIX_
 type CheckoutFilter = "ALL" | "CHECKED_OUT" | "NOT_CHECKED_OUT";
 type DateField = "createdAt" | "pickupDate";
 type NetStatusFilter = "ALL" | "AVAILABLE" | "UNAVAILABLE";
-type AuditFilter = "ALL" | "ETO" | "POA" | "MATCH" | "DIVERGENT";
+type AuditFilter = "ALL" | "ETO" | "POA";
 
 interface ChargeLine {
   chrgTy: string;
@@ -163,8 +163,6 @@ const AUDIT_OPTIONS: { key: AuditFilter; label: string }[] = [
   { key: "ALL", label: "Todas tarifas" },
   { key: "ETO", label: "Somente ETO (c/ markup)" },
   { key: "POA", label: "Somente POA (0% markup)" },
-  { key: "MATCH", label: "✓ % Bate c/ Admin" },
-  { key: "DIVERGENT", label: "⚠ % Diverge do Admin" },
 ];
 
 function fmtBrl(v: number | null | undefined): string {
@@ -201,6 +199,9 @@ export default function PainelComissoesXrsPage() {
   const [rows, setRows] = useState<ReservationRow[]>([]);
   const [stations, setStations] = useState<string[]>([]);
   const [rate, setRate] = useState<number>(0);
+  const [rateInput, setRateInput] = useState<string>("");
+  const [savingRate, setSavingRate] = useState<boolean>(false);
+  const [rateSavedMsg, setRateSavedMsg] = useState<string>("");
   const [totals, setTotals] = useState<any>(null);
   const [totalRecordsInDb, setTotalRecordsInDb] = useState<number>(0);
 
@@ -237,10 +238,8 @@ export default function PainelComissoesXrsPage() {
     totalPages: number;
   }>({ page: 1, pageSize: 25, totalItems: 0, totalPages: 1 });
 
-  // Detalhes expansíveis XRS e explicação de divergência
+  // Detalhes expansíveis XRS
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const [openDivergenceId, setOpenDivergenceId] = useState<string | null>(null);
-  const [showAuditHelp, setShowAuditHelp] = useState<boolean>(false);
 
   // Backfill histórico
   const [backfillCounts, setBackfillCounts] = useState<{
@@ -327,7 +326,9 @@ export default function PainelComissoesXrsPage() {
       } else {
         setRows(Array.isArray(d.reservations) ? d.reservations : []);
         setStations(Array.isArray(d.stations) ? d.stations : []);
-        setRate(Number(d.rate || 0));
+        const apiRate = Number(d.rate || 0);
+        setRate(apiRate);
+        setRateInput((prev) => (prev === "" ? String(apiRate) : prev));
         setTotals(d.totals || null);
         setTotalRecordsInDb(Number(d.totalRecordsInDb || 0));
         if (d.exchangeRates) setExchangeRatesInfo(d.exchangeRates);
@@ -516,8 +517,43 @@ export default function PainelComissoesXrsPage() {
     }
   };
 
+  const rateNum = useMemo(() => {
+    const n = parseFloat(String(rateInput).replace(",", "."));
+    return Number.isFinite(n) && n >= 0 ? n : rate;
+  }, [rateInput, rate]);
+
+  const handleSaveRate = async () => {
+    setSavingRate(true);
+    setRateSavedMsg("");
+    try {
+      const res = await fetch("/api/admin/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: "COMMISSION_RATE", value: String(rateNum) }),
+      });
+      if (!res.ok) {
+        alert("Erro ao salvar percentual de comissão");
+        return;
+      }
+      setRate(rateNum);
+      setRateSavedMsg("Salvo");
+      setTimeout(() => setRateSavedMsg(""), 2500);
+    } catch {
+      alert("Erro de conexão ao salvar percentual de comissão");
+    } finally {
+      setSavingRate(false);
+    }
+  };
+
+  const totalComissaoLive = useMemo(() => {
+    if (!totals) return 0;
+    const base = Number(totals.totalBaseComissaoBrl || 0);
+    return Math.round((base * (rateNum / 100) + Number.EPSILON) * 100) / 100;
+  }, [totals, rateNum]);
+
   const exportCsv = () => {
     const params = buildFilterParams();
+    params.set("commissionRate", String(rateNum));
     params.set("export", "csv");
     window.location.href = `/api/admin/comissoes-xrs?${params.toString()}`;
   };
@@ -547,11 +583,12 @@ export default function PainelComissoesXrsPage() {
             </span>
           </div>
           <p className="text-sm text-gray-400 mt-1 max-w-4xl">
-            <strong className="text-gray-200">Valor Original (NET XRS)</strong> ={" "}
-            <code className="text-blue-300">totalRateEstimateInBookingCurrency</code> ·{" "}
-            <strong className="text-gray-200">Base onde o Markup Aplicou</strong> = Valor Original menos extras/itens 0% margem ·{" "}
-            <strong className="text-gray-200">Markup Real</strong> = <code className="text-emerald-300">Cielo − BA Online XRS</code> (POA sempre R$ 0,00) ·{" "}
-            Comprovação lado a lado do <code className="text-amber-300">% Real × % Setado Admin</code>.
+            <strong className="text-gray-200">Base onde Markup Aplicou</strong> ={" "}
+            <code className="text-blue-300">Basic Rental (00001)</code> ·{" "}
+            <strong className="text-gray-200">Markup Real</strong> ={" "}
+            <code className="text-emerald-300">Basic Rental × % Setado</code> (POA sempre R$ 0,00) ·{" "}
+            <strong className="text-gray-200">Sua Comissão</strong> ={" "}
+            <code className="text-amber-300">% editável × Markup Real</code> (somente ETO Cartão/PIX).
           </p>
         </div>
 
@@ -868,7 +905,7 @@ export default function PainelComissoesXrsPage() {
           </div>
 
           <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
-            <div className="text-xs text-gray-400">Base onde Markup Aplicou (ETO)</div>
+            <div className="text-xs text-gray-400">Base onde Markup Aplicou · Basic Rental (00001)</div>
             <div className="text-xl font-bold text-blue-300 mt-1">{fmtBrl(totals.totalMarkupBaseBrl)}</div>
             <div className="text-[11px] text-gray-400 mt-1">
               {totals.etoCount} ETO · {totals.poaCount} POA (0% markup)
@@ -884,18 +921,46 @@ export default function PainelComissoesXrsPage() {
           </div>
 
           <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
-            <div className="text-xs text-gray-400">Markup Real Aplicado (Caixa)</div>
+            <div className="text-xs text-gray-400">Markup Real (Basic Rental × %)</div>
             <div className="text-xl font-bold text-emerald-400 mt-1">{fmtBrl(totals.totalMarkupRealBrl)}</div>
             <div className="text-[11px] text-emerald-300 mt-1">
-              % médio: <strong>{fmtPct(totals.weightedMarkupPercent)}</strong> · ✓ {totals.matchCount} · ⚠ {totals.divergentCount}
+              % médio: <strong>{fmtPct(totals.weightedMarkupPercent)}</strong>
             </div>
           </div>
 
-          <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
-            <div className="text-xs text-gray-400">Sua Comissão ({rate}%) · ETO</div>
-            <div className="text-xl font-bold text-amber-300 mt-1">{fmtBrl(totals.totalComissaoBrl)}</div>
-            <div className="text-[11px] text-purple-300 mt-1">
-              Base: {fmtBrl(totals.totalBaseComissaoBrl)} · CO: <strong>{totals.checkedOutCount}/{totals.count}</strong>
+          <div className="bg-gray-900 border border-amber-700/50 rounded-xl p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-amber-200/90 font-medium">Sua Comissão (%) · ETO</span>
+              {rateSavedMsg && (
+                <span className="text-[10px] text-emerald-300 font-semibold">{rateSavedMsg}</span>
+              )}
+            </div>
+            <div className="text-xl font-bold text-amber-300 mt-1">{fmtBrl(totalComissaoLive)}</div>
+            <div className="flex items-center gap-1.5 mt-2">
+              <div className="relative flex-1 max-w-[92px]">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={rateInput}
+                  onChange={(e) => setRateInput(e.target.value)}
+                  className="w-full bg-gray-950 border border-gray-700 focus:border-amber-400 rounded px-2 py-1 pr-5 text-xs font-bold text-white"
+                  aria-label="Percentual da comissão"
+                />
+                <span className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] text-gray-400">%</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleSaveRate}
+                disabled={savingRate}
+                className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer"
+                title="Salva o percentual padrão no banco de dados"
+              >
+                {savingRate ? "..." : "Salvar"}
+              </button>
+            </div>
+            <div className="text-[10px] text-purple-300 mt-1.5">
+              Base Mkup: {fmtBrl(totals.totalBaseComissaoBrl)} · CO: <strong>{totals.checkedOutCount}/{totals.count}</strong>
             </div>
           </div>
 
@@ -924,44 +989,6 @@ export default function PainelComissoesXrsPage() {
         </div>
       )}
 
-      {/* Card explicativo do ícone ⓘ no cabeçalho da auditoria */}
-      {showAuditHelp && (
-        <div className="bg-amber-950/35 border border-amber-700/50 rounded-xl p-4 text-xs text-gray-200 space-y-2">
-          <div className="flex items-start justify-between gap-3">
-            <div className="font-semibold text-amber-300 flex items-center gap-2">
-              <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[11px] font-bold">
-                i
-              </span>
-              Por que o &quot;% Real&quot; pode divergir do &quot;% Setado&quot;?
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowAuditHelp(false)}
-              className="text-gray-400 hover:text-white text-xs px-2 py-0.5 rounded border border-gray-700 cursor-pointer"
-            >
-              Fechar
-            </button>
-          </div>
-          <p className="text-gray-300">
-            O <strong>Markup Real</strong> é sempre o dinheiro efetivo que ficou acima do custo XRS (<code>Cielo cobrada − BA Online XRS</code>), dividido pelo pacote total da locação. Ele pode ficar diferente do % atual do painel por 3 motivos normais:
-          </p>
-          <ul className="list-disc pl-5 space-y-1 text-gray-300">
-            <li>
-              <strong>1. Parte do Balcão sem markup:</strong> reservas onde os 25%/30% incidiram só sobre o valor pago <em>Online (BA)</em> — a parcela paga no balcão da Europcar entrou a 0%, derrubando a média sobre o pacote inteiro.
-            </li>
-            <li>
-              <strong>2. Extras opcionais e equipamentos locais a 0%:</strong> itens como cadeirinha, condutor adicional ou correntes de neve obrigatórias (SNOW-IT) são repassados sem margem comercial.
-            </li>
-            <li>
-              <strong>3. Regra por país, promoção ou câmbio do dia:</strong> margem específica configurada para aquele país/promoção na data da venda (diferente do % padrão geral), ou oscilação entre o valor fechado na Cielo e a resposta final do XRS.
-            </li>
-          </ul>
-          <p className="text-[11px] text-amber-200/80">
-            Clique no ícone <strong>ⓘ</strong> ao lado de qualquer reserva com ⚠ Diverge para ver o motivo e a conta exata daquela reserva.
-          </p>
-        </div>
-      )}
-
       {/* Tabela principal */}
       <div className="bg-gray-900 border border-gray-800 rounded-xl overflow-hidden">
         <div className="overflow-x-auto">
@@ -971,24 +998,11 @@ export default function PainelComissoesXrsPage() {
                 <th className="py-3 px-3">Reserva / Datas / Estação</th>
                 <th className="py-3 px-3">Cliente / Pgto / Check-out</th>
                 <th className="py-3 px-3 text-right">Valor Original (NET XRS)</th>
-                <th className="py-3 px-3 text-right">Base onde Markup Aplicou</th>
+                <th className="py-3 px-3 text-right">Base onde Aplicou (Basic Rental)</th>
                 <th className="py-3 px-3 text-right">Valor c/ Markup (Cliente)</th>
-                <th className="py-3 px-3 text-right">Markup Real Aplicado</th>
-                <th className="py-3 px-3 text-right">
-                  <div className="inline-flex items-center justify-end gap-1.5">
-                    <span>% Real × % Setado</span>
-                    <button
-                      type="button"
-                      onClick={() => setShowAuditHelp((prev) => !prev)}
-                      title="Entender por que o % Real pode divergir do % Setado"
-                      aria-label="Explicar divergência percentual"
-                      className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500/20 hover:bg-amber-500/40 text-amber-300 border border-amber-400/50 text-[10px] font-bold normal-case cursor-pointer"
-                    >
-                      i
-                    </button>
-                  </div>
-                </th>
-                <th className="py-3 px-3 text-right">Comissão ({rate}%)</th>
+                <th className="py-3 px-3 text-right">Markup Real (Basic Rental × %)</th>
+                <th className="py-3 px-3 text-right">% Markup Setado</th>
+                <th className="py-3 px-3 text-right">Comissão ({rateNum}%)</th>
                 <th className="py-3 px-3 text-right text-cyan-300">Comissão Europcar POA (10%)</th>
                 <th className="py-3 px-3">Valores XRS Separados</th>
               </tr>
@@ -1117,23 +1131,19 @@ export default function PainelComissoesXrsPage() {
                           )}
                         </td>
 
-                        {/* Base onde o Markup Aplicou */}
+                        {/* Base onde o Markup Aplicou (Basic Rental 00001) */}
                         <td className="py-3 px-3 text-right whitespace-nowrap">
-                          {r.isPoa ? (
+                          {r.basicRentalBrl !== null ? (
                             <div>
-                              <div className="text-gray-400 font-medium">R$ 0,00</div>
-                              <div className="text-[10px] text-amber-300/80">POA (sem markup)</div>
-                            </div>
-                          ) : r.hasNet && r.markupBaseBrl !== null ? (
-                            <div>
-                              <div className="font-semibold text-blue-300">{fmtBrl(r.markupBaseBrl)}</div>
-                              {r.noMarkupItemsBrl > 0 ? (
-                                <div className="text-[10px] text-amber-300 mt-0.5">
-                                  Excluiu {fmtBrl(r.noMarkupItemsBrl)} (0%)
+                              <div className="font-semibold text-blue-300">{fmtBrl(r.basicRentalBrl)}</div>
+                              {r.basicRentalLocal !== null && r.netCurrency && r.netCurrency !== "BRL" && (
+                                <div className="text-[10px] text-gray-400">
+                                  {fmtMoney(r.basicRentalLocal, r.netCurrency)}
                                 </div>
-                              ) : (
-                                <div className="text-[10px] text-gray-500 mt-0.5">100% do pacote</div>
                               )}
+                              <div className="text-[10px] text-gray-500 mt-0.5">
+                                {r.isPoa ? "Basic Rental (POA 0%)" : "Basic Rental (00001)"}
+                              </div>
                             </div>
                           ) : (
                             <span className="text-gray-500">—</span>
@@ -1162,107 +1172,57 @@ export default function PainelComissoesXrsPage() {
                           )}
                         </td>
 
-                        {/* Markup Real Aplicado */}
+                        {/* Markup Real (Basic Rental × % Setado) */}
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           {r.isPoa ? (
                             <div>
                               <div className="font-medium text-gray-400">R$ 0,00</div>
                               <div className="text-[10px] text-gray-500">Sem markup</div>
                             </div>
-                          ) : r.hasNet && r.markupRealBrl !== null ? (
+                          ) : r.markupRealBrl !== null ? (
                             <div>
-                              <div
-                                className={`font-bold ${
-                                  r.markupRealBrl > 0
-                                    ? "text-emerald-300"
-                                    : r.markupRealBrl < 0
-                                      ? "text-red-300"
-                                      : "text-gray-400"
-                                }`}
-                              >
+                              <div className="font-bold text-emerald-300">
                                 {fmtBrl(r.markupRealBrl)}
                               </div>
-                              {r.couponDiscountBrl > 0 && (
-                                <div className="text-[10px] text-gray-400 mt-0.5">
-                                  Pré-cupom: {fmtBrl(r.markupBeforeCouponBrl)}
-                                </div>
-                              )}
-                              {r.expectedMarkupBrl !== null && (
-                                <div className="text-[10px] text-gray-500 mt-0.5">
-                                  Esperado: {fmtBrl(r.expectedMarkupBrl)}
-                                </div>
-                              )}
+                              <div className="text-[10px] text-gray-500 mt-0.5">
+                                {r.adminMarkupPercent !== null
+                                  ? `${fmtPct(r.adminMarkupPercent)} × Basic Rental`
+                                  : "Basic Rental × %"}
+                              </div>
                             </div>
                           ) : (
                             <span className="text-gray-500">—</span>
                           )}
                         </td>
 
-                        {/* % Real vs % Setado Admin */}
+                        {/* % Markup Setado (somente o % setado, ignorando qualquer outra regra) */}
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           {r.isPoa ? (
                             <span className="inline-block px-1.5 py-0.5 rounded bg-gray-800 text-gray-300 border border-gray-700 text-[10px]">
                               POA 0%
                             </span>
-                          ) : r.hasNet ? (
-                            <div className="space-y-0.5">
-                              <div className="font-bold text-amber-300">
-                                Real: {fmtPct(r.markupRealPercent)}
-                              </div>
-                              {r.couponDiscountBrl > 0 && (
-                                <div className="text-[10px] text-teal-300">
-                                  Pré-cupom: {fmtPct(r.markupBeforeCouponPercent)}
-                                </div>
-                              )}
-                              <div className="text-[10px] text-gray-300">
-                                Setado: {r.adminMarkupPercent !== null ? fmtPct(r.adminMarkupPercent) : "—"}
-                              </div>
-                              {r.auditStatus === "MATCH" && (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold">
-                                  ✓ Bate ({r.diffPercentPoints! >= 0 ? "+" : ""}
-                                  {r.diffPercentPoints?.toFixed(2)} p.p.)
-                                </span>
-                              )}
-                              {r.auditStatus === "DIVERGENT" && (
-                                <div className="inline-flex items-center justify-end gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setOpenDivergenceId((prev) => (prev === r.id ? null : r.id))
-                                    }
-                                    title={r.divergenceExplanation || "Clique para ver por que diverge"}
-                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-500/15 hover:bg-red-500/25 text-red-300 border border-red-500/30 text-[10px] font-semibold cursor-pointer transition"
-                                  >
-                                    <span>
-                                      ⚠ Diverge ({r.diffPercentPoints! >= 0 ? "+" : ""}
-                                      {r.diffPercentPoints?.toFixed(2)} p.p.)
-                                    </span>
-                                    <span className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-amber-400/20 text-amber-200 border border-amber-400/50 text-[9px] font-bold">
-                                      i
-                                    </span>
-                                  </button>
-                                </div>
-                              )}
-                              {r.auditStatus === "NO_ADMIN_RECORD" && (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-gray-800 text-gray-400 border border-gray-700 text-[10px]">
-                                  Sem % salvo
-                                </span>
-                              )}
+                          ) : r.adminMarkupPercent !== null ? (
+                            <div className="font-bold text-amber-300">
+                              {fmtPct(r.adminMarkupPercent)}
                             </div>
                           ) : (
-                            <span className="text-gray-500">—</span>
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-gray-800 text-gray-400 border border-gray-700 text-[10px]">
+                              Sem % salvo
+                            </span>
                           )}
                         </td>
 
-                        {/* Comissão (7,5% ETO) */}
+                        {/* Comissão (% editável × Markup Real) */}
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           {r.isPoa ? (
                             <span className="text-gray-500">R$ 0,00</span>
-                          ) : r.geraComissao && r.hasNet ? (
+                          ) : r.geraComissao && r.markupRealBrl !== null ? (
                             <div>
-                              <div className="font-bold text-amber-300">{fmtBrl(r.comissaoBrl)}</div>
+                              <div className="font-bold text-amber-300">
+                                {fmtBrl(Math.round(((r.baseComissaoBrl ?? 0) * (rateNum / 100) + Number.EPSILON) * 100) / 100)}
+                              </div>
                               <div className="text-[10px] text-gray-400">
-                                Base: {fmtBrl(r.baseComissaoBrl)}
+                                Mkup Real: {fmtBrl(r.baseComissaoBrl)}
                               </div>
                             </div>
                           ) : (
@@ -1343,58 +1303,6 @@ export default function PainelComissoesXrsPage() {
                           </div>
                         </td>
                       </tr>
-
-                      {/* Explicação simples do motivo de divergência da reserva */}
-                      {openDivergenceId === r.id && r.auditStatus === "DIVERGENT" && (
-                        <tr className="bg-amber-950/25 border-b border-amber-700/40">
-                          <td colSpan={10} className="px-4 py-3">
-                            <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3 text-xs">
-                              <div className="space-y-1.5 max-w-3xl">
-                                <div className="flex items-center gap-2 font-semibold text-amber-300">
-                                  <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500/25 border border-amber-400/50 text-amber-200 text-[10px] font-bold">
-                                    i
-                                  </span>
-                                  <span>
-                                    Por que a reserva {r.resNumber || r.merchantOrderId} diverge:{" "}
-                                    {r.divergenceShortLabel || "Diferença de regra / base"}
-                                  </span>
-                                </div>
-                                <p className="text-gray-200 leading-relaxed">
-                                  {r.divergenceExplanation}
-                                </p>
-                              </div>
-
-                              <div className="bg-gray-950/80 border border-gray-800 rounded-lg p-2.5 text-[11px] text-gray-300 space-y-1 shrink-0 min-w-[260px]">
-                                <div className="font-semibold text-gray-200">Conferência rápida da conta:</div>
-                                <div>
-                                  Cielo ({fmtBrl(r.cieloPaidBrl)}) − BA Online ({fmtBrl(r.onlineDueBrl)}) ={" "}
-                                  <strong className="text-emerald-300">{fmtBrl(r.markupRealBrl)}</strong>
-                                </div>
-                                {r.onlineDueBrl !== null && r.onlineDueBrl > 0 && r.markupBeforeCouponBrl !== null && (
-                                  <div>
-                                    % só sobre o BA Online:{" "}
-                                    <strong className="text-blue-300">
-                                      {fmtPct((r.markupBeforeCouponBrl / r.onlineDueBrl) * 100)}
-                                    </strong>
-                                  </div>
-                                )}
-                                <div>
-                                  % sobre o pacote ({fmtBrl(r.markupBaseBrl)}):{" "}
-                                  <strong className="text-amber-300">{fmtPct(r.markupRealPercent)}</strong> · Setado:{" "}
-                                  <strong>{fmtPct(r.adminMarkupPercent)}</strong>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => setOpenDivergenceId(null)}
-                                  className="mt-1 text-[10px] text-gray-400 hover:text-white underline cursor-pointer"
-                                >
-                                  Fechar explicação
-                                </button>
-                              </div>
-                            </div>
-                          </td>
-                        </tr>
-                      )}
 
                       {/* Detalhes expansíveis: TODOS os valores vindos do XRS separados */}
                       {isOpen && (
@@ -1671,11 +1579,11 @@ export default function PainelComissoesXrsPage() {
                   <td className="py-3 px-3 text-right text-amber-300 whitespace-nowrap">
                     <div>{fmtPct(totals.weightedMarkupPercent)}</div>
                     <div className="text-[10px] font-normal text-gray-400">
-                      ✓ {totals.matchCount} · ⚠ {totals.divergentCount}
+                      % médio ETO
                     </div>
                   </td>
                   <td className="py-3 px-3 text-right text-amber-300 whitespace-nowrap">
-                    <div>{fmtBrl(totals.totalComissaoBrl)}</div>
+                    <div>{fmtBrl(totalComissaoLive)}</div>
                     <div className="text-[10px] font-normal text-gray-400">
                       Base: {fmtBrl(totals.totalBaseComissaoBrl)}
                     </div>
