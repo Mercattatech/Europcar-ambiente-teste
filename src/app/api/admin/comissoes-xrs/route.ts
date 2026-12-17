@@ -3,9 +3,15 @@ import { Prisma } from '@prisma/client';
 import prisma from '@/lib/prisma';
 import { checkAdmin } from '@/lib/checkAdmin';
 import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
-import { getCachedXrsRows, setCachedXrsRows } from '@/lib/commissions/commissionsCache';
+import {
+  getCachedCouponMap,
+  getCachedXrsRows,
+  setCachedCouponMap,
+  setCachedXrsRows,
+} from '@/lib/commissions/commissionsCache';
 import { getLiveExchangeRates, resolveLiveRateToBrl } from '@/lib/commissions/liveExchangeRates';
 import {
+  aggregatePayerListTotals,
   computeBasicRentalMarkupAndCommission,
   computeDisplayMetricsFromDb,
   computeEuropcarPoaCommissionFromChargeLines,
@@ -13,6 +19,8 @@ import {
   computeRealMarkupAudit,
   convertLocalOrBrl,
   EUROPCAR_POA_COMMISSION_RATE,
+  reconstructBreakdownFromPaymentSplit,
+  resolveRowPayerSplit,
   round2,
   type XrsQuoteBreakdown,
 } from '@/lib/commissions/xrsNetExtractor';
@@ -126,7 +134,10 @@ interface ProjectedRow {
   counterDueBrl: any;
   quoteRaw: any;
   chargeLines: any;
-  optionalInsurances: any;
+  payers: any;
+  optionalTotalLocal: any;
+  optionalTotalBrlSaved: any;
+  fallbackPaymentSplit: any;
 }
 
 async function fetchProjectedRows(
@@ -135,12 +146,28 @@ async function fetchProjectedRows(
   dateField: 'createdAt' | 'pickupDate'
 ): Promise<ProjectedRow[]> {
   const canFilterSqlDate = dateField === 'createdAt' && Boolean(startDate || endDate);
-  const cacheKey = canFilterSqlDate ? `xrs:created:${startDate}|${endDate}` : 'xrs:all';
+  const cacheKey = canFilterSqlDate ? `xrs:v3:created:${startDate}|${endDate}` : 'xrs:v3:all';
   const cached = getCachedXrsRows<ProjectedRow[]>(cacheKey);
   if (cached) return cached;
 
   const gteDate = canFilterSqlDate && startDate ? new Date(`${startDate}T00:00:00.000-03:00`) : null;
   const lteDate = canFilterSqlDate && endDate ? new Date(`${endDate}T23:59:59.999-03:00`) : null;
+
+  if (canFilterSqlDate) {
+    const allCached = getCachedXrsRows<ProjectedRow[]>('xrs:v3:all');
+    if (allCached) {
+      const gteMs = gteDate && !isNaN(gteDate.getTime()) ? gteDate.getTime() : null;
+      const lteMs = lteDate && !isNaN(lteDate.getTime()) ? lteDate.getTime() : null;
+      const sliced = allCached.filter((r) => {
+        const ms = new Date(r.createdAt).getTime();
+        if (gteMs !== null && ms < gteMs) return false;
+        if (lteMs !== null && ms > lteMs) return false;
+        return true;
+      });
+      setCachedXrsRows(cacheKey, sliced);
+      return sliced;
+    }
+  }
 
   const whereParts: Prisma.Sql[] = [];
   if (gteDate && !isNaN(gteDate.getTime())) whereParts.push(Prisma.sql`"createdAt" >= ${gteDate}`);
@@ -236,7 +263,26 @@ async function fetchProjectedRows(
         NULLIF(breakdown->>'counterDueBrl', '')::double precision AS "counterDueBrl",
         breakdown->'quoteRaw' AS "quoteRaw",
         breakdown->'chargeLines' AS "chargeLines",
-        breakdown->'optionalInsurances' AS "optionalInsurances"
+        breakdown->'payers' AS "payers",
+        COALESCE((
+          SELECT SUM(NULLIF(elem->>'rentalPriceAI', '')::double precision)
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(breakdown->'optionalInsurances') = 'array' THEN breakdown->'optionalInsurances' ELSE '[]'::jsonb END
+          ) elem
+        ), 0) AS "optionalTotalLocal",
+        COALESCE((
+          SELECT SUM(COALESCE(NULLIF(elem->>'rentalPriceBrlAI', '')::double precision, NULLIF(elem->>'rentalPriceAI', '')::double precision))
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(breakdown->'optionalInsurances') = 'array' THEN breakdown->'optionalInsurances' ELSE '[]'::jsonb END
+          ) elem
+        ), 0) AS "optionalTotalBrlSaved",
+        CASE
+          WHEN breakdown IS NULL
+            OR jsonb_array_length(CASE WHEN jsonb_typeof(breakdown->'chargeLines') = 'array' THEN breakdown->'chargeLines' ELSE '[]'::jsonb END) = 0
+            OR jsonb_array_length(CASE WHEN jsonb_typeof(breakdown->'payers') = 'array' THEN breakdown->'payers' ELSE '[]'::jsonb END) = 0
+          THEN cd->'paymentSplit'
+          ELSE NULL
+        END AS "fallbackPaymentSplit"
       FROM base
       ORDER BY "createdAt" DESC
     `;
@@ -274,6 +320,18 @@ async function fetchProjectedRows(
       const bd = (row.xrsQuoteBreakdown && typeof row.xrsQuoteBreakdown === 'object'
         ? row.xrsQuoteBreakdown
         : null) as XrsQuoteBreakdown | null;
+      const optList = Array.isArray(bd?.optionalInsurances) ? bd.optionalInsurances : [];
+      const optLocal = optList.reduce((acc: number, ins: any) => acc + (numOrNull(ins?.rentalPriceAI) ?? 0), 0);
+      const optBrlSaved = optList.reduce(
+        (acc: number, ins: any) => acc + (numOrNull(ins?.rentalPriceBrlAI) ?? numOrNull(ins?.rentalPriceAI) ?? 0),
+        0
+      );
+      const hasMissingBreakdownParts =
+        !bd ||
+        !Array.isArray(bd.chargeLines) ||
+        bd.chargeLines.length === 0 ||
+        !Array.isArray(bd.payers) ||
+        bd.payers.length === 0;
       return {
         id: row.id,
         resNumber: row.resNumber,
@@ -320,7 +378,10 @@ async function fetchProjectedRows(
         counterDueBrl: bd?.counterDueBrl ?? null,
         quoteRaw: bd?.quoteRaw ?? null,
         chargeLines: bd?.chargeLines ?? null,
-        optionalInsurances: bd?.optionalInsurances ?? null,
+        payers: bd?.payers ?? null,
+        optionalTotalLocal: optLocal,
+        optionalTotalBrlSaved: optBrlSaved,
+        fallbackPaymentSplit: hasMissingBreakdownParts ? (parsed?.paymentSplit ?? null) : null,
       };
     });
     setCachedXrsRows(cacheKey, mappedFallback);
@@ -337,6 +398,82 @@ export async function GET(request: Request) {
     await ensureXrsNetColumns();
 
     const { searchParams } = new URL(request.url);
+    const detailId = (searchParams.get('detailId') || '').trim();
+    if (detailId) {
+      const detailRow = await prisma.localReservation.findUnique({
+        where: { id: detailId },
+        select: { id: true, resNumber: true, customerData: true, xrsQuoteBreakdown: true },
+      });
+      if (!detailRow) {
+        return NextResponse.json({ error: 'Reserva não encontrada' }, { status: 404 });
+      }
+      const parsedCd = parseCustomerData(detailRow.customerData);
+      const existingBd =
+        detailRow.xrsQuoteBreakdown && typeof detailRow.xrsQuoteBreakdown === 'object'
+          ? (detailRow.xrsQuoteBreakdown as unknown as XrsQuoteBreakdown)
+          : null;
+
+      let finalBreakdown: XrsQuoteBreakdown | null = existingBd;
+      const missingCharges = !existingBd || !Array.isArray(existingBd.chargeLines) || existingBd.chargeLines.length === 0;
+      const missingPayers = !existingBd || !Array.isArray(existingBd.payers) || existingBd.payers.length === 0;
+
+      if ((missingCharges || missingPayers) && parsedCd?.paymentSplit) {
+        const cid = String(parsedCd?.booking?.contractID || '').trim();
+        const recovered = reconstructBreakdownFromPaymentSplit({
+          paymentSplit: parsedCd.paymentSplit,
+          contractID: cid || null,
+          isZeroExcess: cid === '56935495',
+          customerName: `${parsedCd?.nome || ''} ${parsedCd?.sobrenome || ''}`.trim() || null,
+        });
+        if (recovered.chargeLines.length > 0 || recovered.payers.length > 0) {
+          finalBreakdown = existingBd
+            ? {
+                ...existingBd,
+                chargeLines: missingCharges && recovered.chargeLines.length > 0 ? recovered.chargeLines : existingBd.chargeLines,
+                payers: missingPayers && recovered.payers.length > 0 ? recovered.payers : existingBd.payers,
+                onlineDueLocal: existingBd.onlineDueLocal ?? recovered.onlineDueLocal,
+                onlineDueBrl: existingBd.onlineDueBrl ?? recovered.onlineDueBrl,
+                counterDueLocal: existingBd.counterDueLocal ?? recovered.counterDueLocal,
+                counterDueBrl: existingBd.counterDueBrl ?? recovered.counterDueBrl,
+              }
+            : {
+                version: 1,
+                source: 'LOG_XRS',
+                capturedAt: new Date().toISOString(),
+                netAvailable: false,
+                resNumber: detailRow.resNumber,
+                xrsStatusCode: null,
+                quoteRaw: {
+                  xrsBasePrice: null,
+                  basePrice: null,
+                  totalRateEstimate: null,
+                  totalRateEstimateInBookingCurrency: null,
+                  totalRateEstimateInRentingCurrency: null,
+                  currency: null,
+                  bookingCurrencyOfTotalRateEstimate: 'BRL',
+                  rentingCurrencyOfTotalRateEstimate: null,
+                  exchangeRate: null,
+                  isPrepaid: null,
+                  isPriceSecret: null,
+                  areTaxesIncluded: null,
+                },
+                chargeLines: recovered.chargeLines,
+                payers: recovered.payers,
+                onlineDueLocal: recovered.onlineDueLocal,
+                onlineDueBrl: recovered.onlineDueBrl,
+                counterDueLocal: recovered.counterDueLocal,
+                counterDueBrl: recovered.counterDueBrl,
+                includedInsurances: [],
+                mandatoryInsurances: [],
+                optionalInsurances: [],
+                equipments: [],
+              };
+        }
+      }
+
+      return NextResponse.json({ id: detailRow.id, xrsBreakdown: finalBreakdown });
+    }
+
     const startDate = (searchParams.get('startDate') || '').trim();
     const endDate = (searchParams.get('endDate') || '').trim();
     const dateField = searchParams.get('dateField') === 'pickupDate' ? 'pickupDate' : 'createdAt';
@@ -366,16 +503,46 @@ export async function GET(request: Request) {
       'eto_zero_excess_margin_percent_IT',
     ];
 
-    const [configRows, projectedRows, couponUsages, liveRates, totalInDbAll] = await Promise.all([
+    const cachedCouponMap = getCachedCouponMap();
+
+    const [configRows, projectedRows, couponUsages, liveRatesRaw, totalInDbAll] = await Promise.all([
       prisma.contentBlock.findMany({ where: { key: { in: MARGIN_CONFIG_KEYS } } }).catch(() => []),
       fetchProjectedRows(startDate, endDate, dateField),
-      prisma.couponUsage.findMany({
-        where: { resNumber: { not: null }, status: { notIn: ['CANCELLED', 'REFUNDED'] } },
-        select: { resNumber: true, discountAmount: true },
-      }).catch(() => []),
+      cachedCouponMap
+        ? Promise.resolve(null)
+        : prisma.couponUsage.findMany({
+            where: { resNumber: { not: null }, status: { notIn: ['CANCELLED', 'REFUNDED'] } },
+            select: { resNumber: true, discountAmount: true },
+          }).catch(() => []),
       getLiveExchangeRates({ forceRefresh: refreshRates }),
       hasSqlCreatedAtFilter ? prisma.localReservation.count().catch(() => null) : Promise.resolve(null),
     ]);
+
+    let liveRates = liveRatesRaw;
+    if (isCsvExport || isPoaCsvExport) {
+      const fxParam = (searchParams.get('fxRates') || '').trim();
+      if (fxParam) {
+        const fxOverrides: Record<string, number> = {};
+        for (const pair of fxParam.split(',')) {
+          const [rawCode, rawVal] = pair.split(':');
+          const code = String(rawCode || '').trim().toUpperCase();
+          const val = parseFloat(String(rawVal || '').trim());
+          if (code && code !== 'BRL' && Number.isFinite(val) && val > 0) {
+            fxOverrides[code] = val;
+          }
+        }
+        if (Object.keys(fxOverrides).length > 0) {
+          liveRates = {
+            ...liveRatesRaw,
+            ratesToBrl: {
+              ...liveRatesRaw.ratesToBrl,
+              ...fxOverrides,
+              BRL: 1,
+            },
+          };
+        }
+      }
+    }
 
     const cfgMap = new Map<string, number>();
     for (const c of configRows) {
@@ -402,9 +569,13 @@ export async function GET(request: Request) {
       }
       return null;
     };
-    const couponByRes = new Map<string, number>();
-    for (const u of couponUsages) {
-      if (u.resNumber) couponByRes.set(String(u.resNumber).trim(), Number(u.discountAmount || 0));
+    let couponByRes = cachedCouponMap;
+    if (!couponByRes) {
+      couponByRes = new Map<string, number>();
+      for (const u of couponUsages || []) {
+        if (u.resNumber) couponByRes.set(String(u.resNumber).trim(), Number(u.discountAmount || 0));
+      }
+      setCachedCouponMap(couponByRes);
     }
 
     const stationsSet = new Set<string>();
@@ -478,23 +649,42 @@ export async function GET(request: Request) {
           liveRateInfo.isLive ? exchangeRate : null
         );
 
-      const onlineDueLocal = numOrNull(row.onlineDueLocal) ?? numOrNull(row.splitOnlineNetLocal);
-      const counterDueLocal = numOrNull(row.counterDueLocal) ?? numOrNull(row.splitCounterNetLocal);
-      const onlineDueBrl = convertLocalOrBrl(
-        onlineDueLocal,
-        row.onlineDueBrl ?? row.splitOnlineNetBrl,
-        netCurrency,
-        liveRateInfo.isLive ? exchangeRate : null
-      );
-      const counterDueBrl = convertLocalOrBrl(
-        counterDueLocal,
-        row.counterDueBrl ?? row.splitCounterNetBrl,
-        netCurrency,
-        liveRateInfo.isLive ? exchangeRate : null
-      );
+      const customerName = `${row.nome || ''} ${row.sobrenome || ''}`.trim() || '—';
+      const customerEmail = row.email ? String(row.email) : '';
 
       const chargeLinesArr = Array.isArray(row.chargeLines) ? row.chargeLines : [];
-      const noMarkupItemsBrl = computeNoMarkupItemsBrlFromChargeLines(chargeLinesArr, isZeroExcess, {
+      const payersArr = Array.isArray(row.payers) ? row.payers : [];
+      const needRecovery = (chargeLinesArr.length === 0 || payersArr.length === 0) && row.fallbackPaymentSplit;
+      const recovered = needRecovery
+        ? reconstructBreakdownFromPaymentSplit({
+            paymentSplit: row.fallbackPaymentSplit,
+            contractID: cid || null,
+            isZeroExcess,
+            customerName,
+          })
+        : null;
+
+      const effectiveChargeLines =
+        chargeLinesArr.length > 0 ? chargeLinesArr : (recovered?.chargeLines ?? []);
+      const effectivePayers =
+        payersArr.length > 0 ? payersArr : (recovered?.payers ?? []);
+
+      const payerSplit = resolveRowPayerSplit({
+        payers: effectivePayers,
+        chargeLines: effectiveChargeLines,
+        onlineDueLocal: row.onlineDueLocal ?? recovered?.onlineDueLocal,
+        counterDueLocal: row.counterDueLocal ?? recovered?.counterDueLocal,
+        onlineDueBrl: row.onlineDueBrl ?? recovered?.onlineDueBrl,
+        counterDueBrl: row.counterDueBrl ?? recovered?.counterDueBrl,
+        splitOnlineNetLocal: row.splitOnlineNetLocal,
+        splitCounterNetLocal: row.splitCounterNetLocal,
+        splitOnlineNetBrl: row.splitOnlineNetBrl,
+        splitCounterNetBrl: row.splitCounterNetBrl,
+        currency: netCurrency,
+        liveExchangeRate: liveRateInfo.isLive ? exchangeRate : null,
+      });
+
+      const noMarkupItemsBrl = computeNoMarkupItemsBrlFromChargeLines(effectiveChargeLines, isZeroExcess, {
         liveExchangeRate: liveRateInfo.isLive ? exchangeRate : null,
         currency: netCurrency,
       });
@@ -513,8 +703,8 @@ export async function GET(request: Request) {
         status: row.status,
         commissionRate: rate,
         totalXrsBrl,
-        onlineDueBrl,
-        counterDueBrl,
+        onlineDueBrl: payerSplit.onlineDueBrl,
+        counterDueBrl: payerSplit.counterDueBrl,
         cieloPaidBrl,
         noMarkupItemsBrl,
         adminMarkupPercent,
@@ -525,7 +715,7 @@ export async function GET(request: Request) {
         isPoa,
         status: row.status,
         operationalStatus: opStatus,
-        chargeLines: chargeLinesArr,
+        chargeLines: effectiveChargeLines,
         exchangeRate,
         currency: netCurrency,
         useLiveExchangeRate: liveRateInfo.isLive,
@@ -542,23 +732,17 @@ export async function GET(request: Request) {
 
       const geraComissao = brCalc.geraComissao;
 
-      const customerName = `${row.nome || ''} ${row.sobrenome || ''}`.trim() || '—';
-      const customerEmail = row.email ? String(row.email) : '';
-
-      const optArr = Array.isArray(row.optionalInsurances) ? row.optionalInsurances : [];
-      const optionalTotalBrl = optArr.length
-        ? round2(
-            optArr.reduce((acc: number, ins: any) => {
-              const v = convertLocalOrBrl(
-                ins?.rentalPriceAI,
-                ins?.rentalPriceBrlAI ?? ins?.rentalPriceAI,
-                netCurrency,
-                liveRateInfo.isLive ? exchangeRate : null
-              );
-              return acc + (v ?? 0);
-            }, 0)
-          )
-        : 0;
+      const optLocalNum = numOrNull(row.optionalTotalLocal);
+      const optBrlNum = numOrNull(row.optionalTotalBrlSaved);
+      const optionalTotalBrl =
+        (optLocalNum && optLocalNum > 0) || (optBrlNum && optBrlNum > 0)
+          ? (convertLocalOrBrl(
+              optLocalNum,
+              optBrlNum,
+              netCurrency,
+              liveRateInfo.isLive ? exchangeRate : null
+            ) ?? 0)
+          : 0;
 
       return {
         id: row.id,
@@ -619,8 +803,11 @@ export async function GET(request: Request) {
         xrsBasePriceLocal: metrics.netLocal,
         xrsBasePriceBrl: metrics.netBrl,
         optionalTotalBrl,
-        onlineDueBrl: onlineDueBrl !== null ? round2(onlineDueBrl) : null,
-        counterDueBrl: counterDueBrl !== null ? round2(counterDueBrl) : null,
+        businessAccount: payerSplit.businessAccount,
+        onlineDueLocal: payerSplit.onlineDueLocal,
+        counterDueLocal: payerSplit.counterDueLocal,
+        onlineDueBrl: payerSplit.onlineDueBrl,
+        counterDueBrl: payerSplit.counterDueBrl,
         xrsSource: row.xrsSource ?? null,
       };
     });
@@ -735,6 +922,8 @@ export async function GET(request: Request) {
       if (r.checkedOut) checkedOutCount += 1;
     }
 
+    const { payerByCurrency, payerByBa } = aggregatePayerListTotals(filtered);
+
     const totals = {
       count: filtered.length,
       withNetCount,
@@ -760,6 +949,8 @@ export async function GET(request: Request) {
       totalCounterXrsBrl: round2(totalCounterXrsBrl),
       totalCieloPaidBrl: round2(totalCieloPaidBrl),
       totalCouponDiscountBrl: round2(totalCouponDiscountBrl),
+      payerByCurrency,
+      payerByBa,
     };
 
     if (isPoaCsvExport) {
@@ -894,8 +1085,11 @@ export async function GET(request: Request) {
         'Base onde Markup Aplicou - Basic Rental 00001 (BRL)',
         'Valor Cobrado Cliente c/ Markup (BRL)',
         'Cobrado Cielo Online (BRL)',
-        'A Pagar Balcao XRS (BRL)',
-        'Online XRS PayerList (BRL)',
+        'Codigo BA (Conta Empresarial)',
+        'Conta Empresarial BA (Moeda Origem)',
+        'Conta Empresarial BA (BRL)',
+        'Balcao Condutor (Moeda Origem)',
+        'Balcao Condutor (BRL)',
         'Desconto Cupom (BRL)',
         'Markup Real - Basic Rental x % Setado (BRL)',
         '% Markup Setado',
@@ -937,8 +1131,11 @@ export async function GET(request: Request) {
             r.markupBaseBrl !== null ? r.markupBaseBrl.toFixed(2).replace('.', ',') : '—',
             r.clientTotalBrl !== null ? r.clientTotalBrl.toFixed(2).replace('.', ',') : '—',
             r.cieloPaidBrl.toFixed(2).replace('.', ','),
+            r.businessAccount || '',
+            r.onlineDueLocal != null ? r.onlineDueLocal.toFixed(2).replace('.', ',') : '0,00',
+            r.onlineDueBrl != null ? r.onlineDueBrl.toFixed(2).replace('.', ',') : '0,00',
+            r.counterDueLocal != null ? r.counterDueLocal.toFixed(2).replace('.', ',') : '0,00',
             r.counterDueBrl != null ? r.counterDueBrl.toFixed(2).replace('.', ',') : '0,00',
-            r.onlineDueBrl != null ? r.onlineDueBrl.toFixed(2).replace('.', ',') : '',
             r.couponDiscountBrl.toFixed(2).replace('.', ','),
             r.markupRealBrl !== null ? r.markupRealBrl.toFixed(2).replace('.', ',') : '—',
             r.adminMarkupPercent !== null ? r.adminMarkupPercent.toFixed(2).replace('.', ',') + '%' : '—',
@@ -982,8 +1179,11 @@ export async function GET(request: Request) {
           totals.totalMarkupBaseBrl.toFixed(2).replace('.', ','),
           totals.totalClientBrl.toFixed(2).replace('.', ','),
           totals.totalCieloPaidBrl.toFixed(2).replace('.', ','),
-          totals.totalCounterXrsBrl.toFixed(2).replace('.', ','),
+          '',
+          totals.payerByCurrency.length === 1 ? totals.payerByCurrency[0].onlineLocal.toFixed(2).replace('.', ',') : '',
           totals.totalOnlineXrsBrl.toFixed(2).replace('.', ','),
+          totals.payerByCurrency.length === 1 ? totals.payerByCurrency[0].counterLocal.toFixed(2).replace('.', ',') : '',
+          totals.totalCounterXrsBrl.toFixed(2).replace('.', ','),
           totals.totalCouponDiscountBrl.toFixed(2).replace('.', ','),
           totals.totalMarkupRealBrl.toFixed(2).replace('.', ','),
           totals.weightedMarkupPercent !== null ? totals.weightedMarkupPercent.toFixed(2).replace('.', ',') + '%' : '—',
@@ -1001,6 +1201,68 @@ export async function GET(request: Request) {
           .join(';')
       );
 
+      if (totals.payerByCurrency.length > 0) {
+        lines.push('');
+        lines.push(
+          [
+            'RESUMO DIVISAO PAYERLIST POR MOEDA',
+            'Moeda',
+            'Reservas',
+            'Conta Empresarial BA (Moeda Origem)',
+            'Conta Empresarial BA (BRL)',
+            'Balcao Condutor (Moeda Origem)',
+            'Balcao Condutor (BRL)',
+          ]
+            .map(csvCell)
+            .join(';')
+        );
+        for (const c of totals.payerByCurrency) {
+          lines.push(
+            [
+              '',
+              c.currency,
+              String(c.count),
+              c.onlineLocal.toFixed(2).replace('.', ','),
+              c.onlineBrl.toFixed(2).replace('.', ','),
+              c.counterLocal.toFixed(2).replace('.', ','),
+              c.counterBrl.toFixed(2).replace('.', ','),
+            ]
+              .map(csvCell)
+              .join(';')
+          );
+        }
+      }
+
+      if (totals.payerByBa.length > 0) {
+        lines.push('');
+        lines.push(
+          [
+            'RESUMO POR CONTA EMPRESARIAL (BA)',
+            'Codigo BA',
+            'Moeda',
+            'Reservas',
+            'Total BA (Moeda Origem)',
+            'Total BA (BRL)',
+          ]
+            .map(csvCell)
+            .join(';')
+        );
+        for (const ba of totals.payerByBa) {
+          lines.push(
+            [
+              '',
+              ba.businessAccount,
+              ba.currency,
+              String(ba.count),
+              ba.totalLocal.toFixed(2).replace('.', ','),
+              ba.totalBrl.toFixed(2).replace('.', ','),
+            ]
+              .map(csvCell)
+              .join(';')
+          );
+        }
+      }
+
       return new NextResponse('\uFEFF' + lines.join('\n'), {
         status: 200,
         headers: {
@@ -1016,27 +1278,10 @@ export async function GET(request: Request) {
     const startIdx = (safePage - 1) * pageSize;
     const pageRows = filtered.slice(startIdx, startIdx + pageSize);
 
-    // Carrega o xrsQuoteBreakdown completo somente para os itens da página atual
-    const pageIds = pageRows.map((r) => r.id);
-    const breakdownById = new Map<string, XrsQuoteBreakdown | null>();
-    if (pageIds.length > 0) {
-      const details = await prisma.localReservation.findMany({
-        where: { id: { in: pageIds } },
-        select: { id: true, xrsQuoteBreakdown: true },
-      });
-      for (const d of details) {
-        breakdownById.set(
-          d.id,
-          d.xrsQuoteBreakdown && typeof d.xrsQuoteBreakdown === 'object'
-            ? (d.xrsQuoteBreakdown as unknown as XrsQuoteBreakdown)
-            : null
-        );
-      }
-    }
-
     const reservationsWithDetails = pageRows.map((r) => ({
       ...r,
-      xrsBreakdown: breakdownById.get(r.id) ?? null,
+      hasBreakdown: Boolean(r.xrsSource),
+      xrsBreakdown: null,
     }));
 
     return NextResponse.json({

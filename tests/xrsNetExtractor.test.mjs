@@ -9,6 +9,9 @@ import {
   computeBasicRentalMarkupAndCommission,
   computeNoMarkupItemsBrlFromChargeLines,
   convertLocalOrBrl,
+  resolveRowPayerSplit,
+  aggregatePayerListTotals,
+  reconstructBreakdownFromPaymentSplit,
 } from '../src/lib/commissions/xrsNetExtractor.ts';
 import { resolveLiveRateToBrl } from '../src/lib/commissions/liveExchangeRates.ts';
 import { computeReservationMetrics } from '../src/lib/europcar/reservationMetrics.ts';
@@ -625,4 +628,183 @@ test('computeBasicRentalMarkupAndCommission calcula Basic Rental (00001) × % Se
   assert.equal(poaRes.markupSetadoPercent, 0);
   assert.equal(poaRes.markupRealBrl, 0);
   assert.equal(poaRes.comissaoBrl, 0);
+});
+
+test('resolveRowPayerSplit converte BA e Balcão pelo câmbio ao vivo (reserva real 1209740991)', () => {
+  const split = resolveRowPayerSplit({
+    payers: [
+      { side: 'online', businessAccount: '73675595', dvrName: null, dueLocal: 859.95, dueBrl: 5368.17 },
+      { side: 'counter', businessAccount: null, dvrName: 'Clarice', dueLocal: 373.95, dueBrl: 2334.35 },
+    ],
+    chargeLines: [],
+    onlineDueLocal: 859.95,
+    counterDueLocal: 373.95,
+    onlineDueBrl: 5368.17,
+    counterDueBrl: 2334.35,
+    currency: 'EUR',
+    liveExchangeRate: 6.1773,
+  });
+
+  assert.equal(split.businessAccount, '73675595');
+  assert.equal(split.onlineDueLocal, 859.95);
+  assert.equal(split.counterDueLocal, 373.95);
+  assert.equal(split.onlineDueBrl, 5312.17);
+  assert.equal(split.counterDueBrl, 2310.0);
+});
+
+test('aggregatePayerListTotals soma por moeda e por Conta Empresarial (BA)', () => {
+  const { payerByCurrency, payerByBa } = aggregatePayerListTotals([
+    {
+      netCurrency: 'EUR',
+      businessAccount: '73675595',
+      onlineDueLocal: 859.95,
+      onlineDueBrl: 5312.17,
+      counterDueLocal: 373.95,
+      counterDueBrl: 2310.0,
+    },
+    {
+      netCurrency: 'EUR',
+      businessAccount: '73804373',
+      onlineDueLocal: 100.0,
+      onlineDueBrl: 617.73,
+      counterDueLocal: 0,
+      counterDueBrl: 0,
+    },
+    {
+      netCurrency: 'CHF',
+      businessAccount: '73675595',
+      onlineDueLocal: 176.25,
+      onlineDueBrl: 1174.28,
+      counterDueLocal: 27.03,
+      counterDueBrl: 180.09,
+    },
+    {
+      netCurrency: 'BRL',
+      businessAccount: null,
+      onlineDueLocal: 0,
+      onlineDueBrl: 0,
+      counterDueLocal: 432.0,
+      counterDueBrl: 432.0,
+    },
+  ]);
+
+  assert.equal(payerByCurrency.length, 3);
+  const eur = payerByCurrency.find((c) => c.currency === 'EUR');
+  assert.ok(eur);
+  assert.equal(eur.count, 2);
+  assert.equal(eur.onlineLocal, 959.95);
+  assert.equal(eur.onlineBrl, 5929.9);
+  assert.equal(eur.counterLocal, 373.95);
+  assert.equal(eur.counterBrl, 2310.0);
+
+  const chf = payerByCurrency.find((c) => c.currency === 'CHF');
+  assert.ok(chf);
+  assert.equal(chf.onlineLocal, 176.25);
+  assert.equal(chf.counterLocal, 27.03);
+
+  const brl = payerByCurrency.find((c) => c.currency === 'BRL');
+  assert.ok(brl);
+  assert.equal(brl.counterLocal, 432.0);
+  assert.equal(brl.counterBrl, 432.0);
+
+  assert.equal(payerByBa.length, 3);
+  assert.equal(payerByBa[0].businessAccount, '73675595');
+  assert.equal(payerByBa[0].currency, 'EUR');
+  assert.equal(payerByBa[0].totalLocal, 859.95);
+  assert.equal(payerByBa[0].totalBrl, 5312.17);
+});
+
+test('reconstructBreakdownFromPaymentSplit recupera Basic Rental NET, extras 0%, BA e Balcão em ZAR (caso 1209790765)', () => {
+  // Simula paymentSplit salvo no checkout (online com 25% markup sobre pacote base + extra GPS 0%)
+  const paymentSplit = {
+    onlineMarkupPercent: 25,
+    online: {
+      payerListLocal: 3180.0,
+      payerListBRL: 1052.58,
+      netSubtotalLocal: 3180.0,
+      netSubtotalBRL: 1052.58,
+      subtotalLocal: 3930.0, // 3000 * 1.25 + 180 extra = 3930
+      subtotalBRL: 1300.83, // 993 * 1.25 + 59.58 extra = 1300.83
+      lines: [
+        {
+          chrgTy: '00001',
+          auxK: '',
+          originalDesc: 'Basic Rental',
+          label: 'Diárias do veículo',
+          mapped: true,
+          side: 'online',
+          priceLocal: 2500.0, // 2000 NET * 1.25
+          priceBRL: 827.5, // 662 NET * 1.25
+        },
+        {
+          chrgTy: '00028',
+          auxK: '',
+          originalDesc: 'VAT',
+          label: 'Impostos',
+          mapped: true,
+          side: 'online',
+          priceLocal: 1250.0, // 1000 NET * 1.25
+          priceBRL: 413.75, // 331 NET * 1.25
+        },
+        {
+          chrgTy: 'GPS',
+          auxK: 'GPS',
+          originalDesc: 'GPS Navigation',
+          label: 'GPS',
+          mapped: true,
+          side: 'online',
+          priceLocal: 180.0, // extra 0%
+          priceBRL: 59.58, // extra 0%
+        },
+      ],
+    },
+    counter: {
+      payerListLocal: 950.0,
+      payerListBRL: 314.45,
+      netSubtotalLocal: 950.0,
+      netSubtotalBRL: 314.45,
+      lines: [
+        {
+          chrgTy: '00017',
+          auxK: '',
+          originalDesc: 'One-Way Charge',
+          label: 'Taxa de retorno',
+          mapped: true,
+          side: 'counter',
+          priceLocal: 950.0,
+          priceBRL: 314.45,
+        },
+      ],
+    },
+  };
+
+  const recovered = reconstructBreakdownFromPaymentSplit({
+    paymentSplit,
+    contractID: '56935466',
+    isZeroExcess: false,
+    customerName: 'AUGUSTO TESTE',
+  });
+
+  assert.equal(recovered.onlineDueLocal, 3180.0);
+  assert.equal(recovered.counterDueLocal, 950.0);
+  assert.equal(recovered.payers.length, 2);
+  assert.equal(recovered.payers[0].businessAccount, '73675595');
+  assert.equal(recovered.payers[0].dueLocal, 3180.0);
+  assert.equal(recovered.payers[1].dueLocal, 950.0);
+
+  const basicLine = recovered.chargeLines.find((l) => l.chrgTy === '00001');
+  assert.ok(basicLine);
+  assert.equal(basicLine.price, 2000.0);
+  assert.equal(basicLine.priceInBookingCurrency, 662.0);
+  assert.equal(basicLine.businessAccount, '73675595');
+
+  const gpsLine = recovered.chargeLines.find((l) => l.chrgTy === 'GPS');
+  assert.ok(gpsLine);
+  assert.equal(gpsLine.price, 180.0);
+  assert.equal(gpsLine.priceInBookingCurrency, 59.58);
+
+  const counterLine = recovered.chargeLines.find((l) => l.chrgTy === '00017');
+  assert.ok(counterLine);
+  assert.equal(counterLine.payerSide, 'counter');
+  assert.equal(counterLine.price, 950.0);
 });

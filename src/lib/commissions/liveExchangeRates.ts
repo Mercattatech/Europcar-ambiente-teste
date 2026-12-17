@@ -13,7 +13,8 @@ export interface LiveExchangeRatesSnapshot {
 }
 
 const TTL_MS = 15 * 60 * 1000;
-const REQUEST_TIMEOUT_MS = 4000;
+const STALE_MAX_MS = 6 * 60 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 2500;
 
 let cachedSnapshot: LiveExchangeRatesSnapshot | null = null;
 let cachedAtMs = 0;
@@ -121,12 +122,40 @@ async function fetchFromAwesomeApi(): Promise<LiveExchangeRatesSnapshot | null> 
   }
 }
 
-async function loadLiveSnapshot(): Promise<LiveExchangeRatesSnapshot> {
-  const fromOpenEr = await fetchFromOpenErApi();
-  if (fromOpenEr) return fromOpenEr;
+function raceFirstTruthy<T>(promises: Array<Promise<T | null>>): Promise<T | null> {
+  return new Promise((resolve) => {
+    let pending = promises.length;
+    let settled = false;
+    if (pending === 0) {
+      resolve(null);
+      return;
+    }
+    for (const p of promises) {
+      p.then((val) => {
+        if (!settled && val) {
+          settled = true;
+          resolve(val);
+          return;
+        }
+        pending -= 1;
+        if (!settled && pending <= 0) {
+          settled = true;
+          resolve(null);
+        }
+      }).catch(() => {
+        pending -= 1;
+        if (!settled && pending <= 0) {
+          settled = true;
+          resolve(null);
+        }
+      });
+    }
+  });
+}
 
-  const fromFrankfurter = await fetchFromFrankfurter();
-  if (fromFrankfurter) return fromFrankfurter;
+async function loadLiveSnapshot(): Promise<LiveExchangeRatesSnapshot> {
+  const fromPrimary = await raceFirstTruthy([fetchFromOpenErApi(), fetchFromFrankfurter()]);
+  if (fromPrimary) return fromPrimary;
 
   const fromAwesome = await fetchFromAwesomeApi();
   if (fromAwesome) return fromAwesome;
@@ -146,24 +175,7 @@ async function loadLiveSnapshot(): Promise<LiveExchangeRatesSnapshot> {
   };
 }
 
-/**
- * Obtém as cotações atuais (1 unidade da moeda estrangeira → BRL) com cache de 15 minutos
- * e fallback automático entre Open ER API, Frankfurter e AwesomeAPI.
- */
-export async function getLiveExchangeRates(opts?: {
-  forceRefresh?: boolean;
-}): Promise<LiveExchangeRatesSnapshot> {
-  const forceRefresh = !!opts?.forceRefresh;
-  const now = Date.now();
-
-  if (!forceRefresh && cachedSnapshot && now - cachedAtMs < TTL_MS) {
-    return cachedSnapshot;
-  }
-
-  if (inflightFetch && !forceRefresh) {
-    return inflightFetch;
-  }
-
+function triggerRefresh(): Promise<LiveExchangeRatesSnapshot> {
   const run = loadLiveSnapshot()
     .then((snap) => {
       if (snap.source !== 'UNAVAILABLE') {
@@ -180,6 +192,36 @@ export async function getLiveExchangeRates(opts?: {
 
   inflightFetch = run;
   return run;
+}
+
+/**
+ * Obtém as cotações atuais (1 unidade da moeda estrangeira → BRL) com cache de 15 minutos,
+ * stale-while-revalidate de até 6 horas e race paralelo entre Open ER API e Frankfurter.
+ */
+export async function getLiveExchangeRates(opts?: {
+  forceRefresh?: boolean;
+}): Promise<LiveExchangeRatesSnapshot> {
+  const forceRefresh = !!opts?.forceRefresh;
+  const now = Date.now();
+
+  if (!forceRefresh && cachedSnapshot) {
+    const age = now - cachedAtMs;
+    if (age < TTL_MS) {
+      return cachedSnapshot;
+    }
+    if (age < STALE_MAX_MS) {
+      if (!inflightFetch) {
+        void triggerRefresh();
+      }
+      return cachedSnapshot;
+    }
+  }
+
+  if (inflightFetch && !forceRefresh) {
+    return inflightFetch;
+  }
+
+  return triggerRefresh();
 }
 
 /**

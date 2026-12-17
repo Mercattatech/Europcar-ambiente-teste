@@ -1040,3 +1040,388 @@ export function computeBasicRentalMarkupAndCommission(
     comissaoBrl,
   };
 }
+
+export interface ResolvedPayerSplit {
+  businessAccount: string | null;
+  onlineDueLocal: number | null;
+  counterDueLocal: number | null;
+  onlineDueBrl: number | null;
+  counterDueBrl: number | null;
+}
+
+export interface PayerCurrencySummary {
+  currency: string;
+  count: number;
+  onlineLocal: number;
+  onlineBrl: number;
+  counterLocal: number;
+  counterBrl: number;
+}
+
+export interface PayerBaSummary {
+  businessAccount: string;
+  currency: string;
+  count: number;
+  totalLocal: number;
+  totalBrl: number;
+}
+
+export function resolveRowPayerSplit(params: {
+  payers?: any[] | null;
+  chargeLines?: any[] | null;
+  onlineDueLocal?: any;
+  counterDueLocal?: any;
+  onlineDueBrl?: any;
+  counterDueBrl?: any;
+  splitOnlineNetLocal?: any;
+  splitCounterNetLocal?: any;
+  splitOnlineNetBrl?: any;
+  splitCounterNetBrl?: any;
+  currency: string | null;
+  liveExchangeRate: number | null;
+}): ResolvedPayerSplit {
+  const cur = params.currency ? String(params.currency).trim().toUpperCase() : null;
+  const payersArr = Array.isArray(params.payers) ? params.payers.filter((p) => p && typeof p === 'object') : [];
+  const chargesArr = Array.isArray(params.chargeLines) ? params.chargeLines.filter((c) => c && typeof c === 'object') : [];
+
+  const baSet = new Set<string>();
+  let hasOnlinePayer = false;
+  let hasCounterPayer = false;
+  let sumPayerOnlineLocal = 0;
+  let sumPayerOnlineBrl = 0;
+  let sumPayerCounterLocal = 0;
+  let sumPayerCounterBrl = 0;
+  let hasPayerOnlineBrl = false;
+  let hasPayerCounterBrl = false;
+
+  for (const p of payersArr) {
+    const side = String(p.side || '').trim().toLowerCase();
+    const dLocal = parseNumOrNull(p.dueLocal);
+    const dBrl = parseNumOrNull(p.dueBrl);
+    if (side === 'online') {
+      hasOnlinePayer = true;
+      if (dLocal !== null) sumPayerOnlineLocal += dLocal;
+      if (dBrl !== null) {
+        sumPayerOnlineBrl += dBrl;
+        hasPayerOnlineBrl = true;
+      }
+      const ba = p.businessAccount ? String(p.businessAccount).trim() : '';
+      if (ba) baSet.add(ba);
+    } else if (side === 'counter') {
+      hasCounterPayer = true;
+      if (dLocal !== null) sumPayerCounterLocal += dLocal;
+      if (dBrl !== null) {
+        sumPayerCounterBrl += dBrl;
+        hasPayerCounterBrl = true;
+      }
+    }
+  }
+
+  if (baSet.size === 0) {
+    for (const cl of chargesArr) {
+      if (String(cl.payerSide || '').trim().toLowerCase() === 'online') {
+        const ba = cl.businessAccount ? String(cl.businessAccount).trim() : '';
+        if (ba) baSet.add(ba);
+      }
+    }
+  }
+
+  const businessAccount = baSet.size > 0 ? Array.from(baSet).join(', ') : null;
+
+  const payersOnlineLocal = hasOnlinePayer ? round2(sumPayerOnlineLocal) : null;
+  const payersCounterLocal = hasCounterPayer ? round2(sumPayerCounterLocal) : null;
+  const payersOnlineBrl = hasPayerOnlineBrl ? round2(sumPayerOnlineBrl) : null;
+  const payersCounterBrl = hasPayerCounterBrl ? round2(sumPayerCounterBrl) : null;
+
+  const rawOnlineLocal =
+    parseNumOrNull(params.onlineDueLocal) ?? payersOnlineLocal ?? parseNumOrNull(params.splitOnlineNetLocal);
+  const rawCounterLocal =
+    parseNumOrNull(params.counterDueLocal) ?? payersCounterLocal ?? parseNumOrNull(params.splitCounterNetLocal);
+
+  const onlineDueLocal = rawOnlineLocal !== null ? round2(rawOnlineLocal) : null;
+  const counterDueLocal = rawCounterLocal !== null ? round2(rawCounterLocal) : null;
+
+  const convertToBrl = (localVal: number | null, fallbackBrlVal: any): number | null => {
+    const fb = parseNumOrNull(fallbackBrlVal);
+    if (cur === 'BRL') {
+      const v = localVal ?? fb;
+      return v !== null ? round2(v) : null;
+    }
+    if (params.liveExchangeRate !== null && params.liveExchangeRate > 0 && localVal !== null) {
+      return round2(localVal * params.liveExchangeRate);
+    }
+    return fb !== null ? round2(fb) : null;
+  };
+
+  const onlineDueBrl = convertToBrl(
+    onlineDueLocal,
+    params.onlineDueBrl ?? payersOnlineBrl ?? params.splitOnlineNetBrl
+  );
+  const counterDueBrl = convertToBrl(
+    counterDueLocal,
+    params.counterDueBrl ?? payersCounterBrl ?? params.splitCounterNetBrl
+  );
+
+  return {
+    businessAccount,
+    onlineDueLocal,
+    counterDueLocal,
+    onlineDueBrl,
+    counterDueBrl,
+  };
+}
+
+export function aggregatePayerListTotals(
+  rows: Array<{
+    netCurrency: string | null;
+    businessAccount: string | null;
+    onlineDueLocal: number | null;
+    onlineDueBrl: number | null;
+    counterDueLocal: number | null;
+    counterDueBrl: number | null;
+  }>
+): {
+  payerByCurrency: PayerCurrencySummary[];
+  payerByBa: PayerBaSummary[];
+} {
+  const byCur = new Map<string, PayerCurrencySummary>();
+  const byBa = new Map<string, PayerBaSummary>();
+
+  for (const r of rows) {
+    const cur = (r.netCurrency || 'BRL').trim().toUpperCase() || 'BRL';
+    const onLoc = r.onlineDueLocal ?? 0;
+    const onBrl = r.onlineDueBrl ?? 0;
+    const ctLoc = r.counterDueLocal ?? 0;
+    const ctBrl = r.counterDueBrl ?? 0;
+
+    const hasAnyValue =
+      (r.onlineDueLocal !== null && r.onlineDueLocal !== 0) ||
+      (r.onlineDueBrl !== null && r.onlineDueBrl !== 0) ||
+      (r.counterDueLocal !== null && r.counterDueLocal !== 0) ||
+      (r.counterDueBrl !== null && r.counterDueBrl !== 0);
+
+    if (hasAnyValue) {
+      const entry = byCur.get(cur) || {
+        currency: cur,
+        count: 0,
+        onlineLocal: 0,
+        onlineBrl: 0,
+        counterLocal: 0,
+        counterBrl: 0,
+      };
+      entry.count += 1;
+      entry.onlineLocal += onLoc;
+      entry.onlineBrl += onBrl;
+      entry.counterLocal += ctLoc;
+      entry.counterBrl += ctBrl;
+      byCur.set(cur, entry);
+    }
+
+    const ba = r.businessAccount ? String(r.businessAccount).trim() : '';
+    if (ba && (onLoc > 0 || onBrl > 0)) {
+      const key = `${ba}|${cur}`;
+      const baEntry = byBa.get(key) || {
+        businessAccount: ba,
+        currency: cur,
+        count: 0,
+        totalLocal: 0,
+        totalBrl: 0,
+      };
+      baEntry.count += 1;
+      baEntry.totalLocal += onLoc;
+      baEntry.totalBrl += onBrl;
+      byBa.set(key, baEntry);
+    }
+  }
+
+  const payerByCurrency = Array.from(byCur.values())
+    .map((e) => ({
+      ...e,
+      onlineLocal: round2(e.onlineLocal),
+      onlineBrl: round2(e.onlineBrl),
+      counterLocal: round2(e.counterLocal),
+      counterBrl: round2(e.counterBrl),
+    }))
+    .sort((a, b) => b.onlineBrl + b.counterBrl - (a.onlineBrl + a.counterBrl));
+
+  const payerByBa = Array.from(byBa.values())
+    .map((e) => ({
+      ...e,
+      totalLocal: round2(e.totalLocal),
+      totalBrl: round2(e.totalBrl),
+    }))
+    .sort((a, b) => b.totalBrl - a.totalBrl);
+
+  return { payerByCurrency, payerByBa };
+}
+
+export function reconstructBreakdownFromPaymentSplit(params: {
+  paymentSplit: any;
+  contractID?: string | null;
+  isZeroExcess?: boolean;
+  customerName?: string | null;
+}): {
+  chargeLines: XrsChargeLineBreakdown[];
+  payers: XrsPayerBreakdown[];
+  onlineDueLocal: number | null;
+  onlineDueBrl: number | null;
+  counterDueLocal: number | null;
+  counterDueBrl: number | null;
+} {
+  const empty = {
+    chargeLines: [] as XrsChargeLineBreakdown[],
+    payers: [] as XrsPayerBreakdown[],
+    onlineDueLocal: null,
+    onlineDueBrl: null,
+    counterDueLocal: null,
+    counterDueBrl: null,
+  };
+  const ps = params.paymentSplit;
+  if (!ps || typeof ps !== 'object') return empty;
+
+  const cid = String(params.contractID || '').trim();
+  const inferredBa =
+    cid === '56935495' || cid === '73804373'
+      ? '73804373'
+      : cid === '56935466' || cid === '73675595'
+        ? '73675595'
+        : null;
+
+  const chargeLines: XrsChargeLineBreakdown[] = [];
+  const payers: XrsPayerBreakdown[] = [];
+
+  const online = ps.online && typeof ps.online === 'object' ? ps.online : null;
+  let onlineDueLocal: number | null = null;
+  let onlineDueBrl: number | null = null;
+
+  if (online) {
+    const rawOnLocal = parseNumOrNull(online.payerListLocal ?? online.netSubtotalLocal);
+    const rawOnBrl = parseNumOrNull(online.payerListBRL ?? online.netSubtotalBRL);
+    onlineDueLocal = rawOnLocal !== null ? round2(rawOnLocal) : null;
+    onlineDueBrl = rawOnBrl !== null ? round2(rawOnBrl) : null;
+
+    const onlineLines: any[] = Array.isArray(online.lines) ? online.lines : [];
+    const parsedOnlineLines = onlineLines.map((raw: any) => {
+      const chrgTy = String(raw?.chrgTy || '').trim();
+      const auxK = String(raw?.auxK || '').trim().toUpperCase();
+      const origDesc = String(raw?.originalDesc || raw?.chrgTyDesc || raw?.label || chrgTy).trim();
+      const priceBRL = parseNumOrNull(raw?.priceBRL ?? raw?.priceInBookingCurrency) ?? 0;
+      const priceLocal = parseNumOrNull(raw?.priceLocal ?? raw?.price) ?? 0;
+      const splitLine: SplitLine = {
+        chrgTy,
+        auxK,
+        originalDesc: origDesc,
+        label: String(raw?.label || origDesc),
+        mapped: Boolean(raw?.mapped),
+        side: 'online',
+        priceBRL,
+        priceLocal,
+      };
+      const extra = isExtraChargeLine(splitLine, !!params.isZeroExcess);
+      return { chrgTy, auxK, origDesc, priceBRL, priceLocal, extra };
+    });
+
+    const onlineExtraLocal = parsedOnlineLines.reduce((acc: number, l) => acc + (l.extra ? l.priceLocal : 0), 0);
+    const onlineExtraBrl = parsedOnlineLines.reduce((acc: number, l) => acc + (l.extra ? l.priceBRL : 0), 0);
+
+    const subLocal = parseNumOrNull(online.subtotalLocal) ?? 0;
+    const netSubLocal = parseNumOrNull(online.netSubtotalLocal) ?? 0;
+    const subBrl = parseNumOrNull(online.subtotalBRL) ?? 0;
+    const netSubBrl = parseNumOrNull(online.netSubtotalBRL) ?? 0;
+
+    const markedBaseLocal = subLocal - onlineExtraLocal;
+    const netBaseLocal = netSubLocal - onlineExtraLocal;
+    const markedBaseBrl = subBrl - onlineExtraBrl;
+    const netBaseBrl = netSubBrl - onlineExtraBrl;
+    const markupPct = parseNumOrNull(ps.onlineMarkupPercent) ?? 0;
+
+    const invFactorLocal =
+      markedBaseLocal > 0 && netBaseLocal > 0 && markedBaseLocal > netBaseLocal + 0.01
+        ? netBaseLocal / markedBaseLocal
+        : markupPct > 0 && subLocal > netSubLocal + 0.01
+          ? 1 / (1 + markupPct / 100)
+          : 1;
+
+    const invFactorBrl =
+      markedBaseBrl > 0 && netBaseBrl > 0 && markedBaseBrl > netBaseBrl + 0.01
+        ? netBaseBrl / markedBaseBrl
+        : markupPct > 0 && subBrl > netSubBrl + 0.01
+          ? 1 / (1 + markupPct / 100)
+          : 1;
+
+    for (const l of parsedOnlineLines) {
+      chargeLines.push({
+        chrgTy: l.chrgTy,
+        auxK: l.auxK,
+        chrgTyDesc: l.origDesc,
+        chrgPct: null,
+        price: l.extra ? round2(l.priceLocal) : round2(l.priceLocal * invFactorLocal),
+        priceInBookingCurrency: l.extra ? round2(l.priceBRL) : round2(l.priceBRL * invFactorBrl),
+        payerSide: 'online',
+        businessAccount: inferredBa,
+        dvrName: null,
+      });
+    }
+
+    if ((onlineDueLocal ?? 0) > 0 || (onlineDueBrl ?? 0) > 0) {
+      payers.push({
+        side: 'online',
+        businessAccount: inferredBa,
+        dvrName: null,
+        dueLocal: onlineDueLocal ?? 0,
+        dueBrl: onlineDueBrl ?? 0,
+      });
+    }
+  }
+
+  const counter = ps.counter && typeof ps.counter === 'object' ? ps.counter : null;
+  let counterDueLocal: number | null = null;
+  let counterDueBrl: number | null = null;
+  const driverName = params.customerName ? String(params.customerName).trim() || null : null;
+
+  if (counter) {
+    const rawCtLocal = parseNumOrNull(counter.payerListLocal ?? counter.netSubtotalLocal);
+    const rawCtBrl = parseNumOrNull(counter.payerListBRL ?? counter.netSubtotalBRL);
+    counterDueLocal = rawCtLocal !== null ? round2(rawCtLocal) : null;
+    counterDueBrl = rawCtBrl !== null ? round2(rawCtBrl) : null;
+
+    const counterLines = Array.isArray(counter.lines) ? counter.lines : [];
+    for (const raw of counterLines) {
+      const chrgTy = String(raw?.chrgTy || '').trim();
+      const auxK = String(raw?.auxK || '').trim().toUpperCase();
+      const origDesc = String(raw?.originalDesc || raw?.chrgTyDesc || raw?.label || chrgTy).trim();
+      const priceBRL = round2(parseNumOrNull(raw?.priceBRL ?? raw?.priceInBookingCurrency) ?? 0);
+      const priceLocal = round2(parseNumOrNull(raw?.priceLocal ?? raw?.price) ?? 0);
+      chargeLines.push({
+        chrgTy,
+        auxK,
+        chrgTyDesc: origDesc,
+        chrgPct: null,
+        price: priceLocal,
+        priceInBookingCurrency: priceBRL,
+        payerSide: 'counter',
+        businessAccount: null,
+        dvrName: driverName,
+      });
+    }
+
+    if ((counterDueLocal ?? 0) > 0 || (counterDueBrl ?? 0) > 0) {
+      payers.push({
+        side: 'counter',
+        businessAccount: null,
+        dvrName: driverName,
+        dueLocal: counterDueLocal ?? 0,
+        dueBrl: counterDueBrl ?? 0,
+      });
+    }
+  }
+
+  return {
+    chargeLines,
+    payers,
+    onlineDueLocal,
+    onlineDueBrl,
+    counterDueLocal,
+    counterDueBrl,
+  };
+}

@@ -127,10 +127,59 @@ interface ReservationRow {
   xrsBasePriceLocal: number | null;
   xrsBasePriceBrl: number | null;
   optionalTotalBrl: number;
+  businessAccount: string | null;
+  onlineDueLocal: number | null;
+  counterDueLocal: number | null;
   onlineDueBrl: number | null;
   counterDueBrl: number | null;
   xrsSource: string | null;
   xrsBreakdown: XrsBreakdown | null;
+}
+
+interface PayerCurrencySummary {
+  currency: string;
+  count: number;
+  onlineLocal: number;
+  onlineBrl: number;
+  counterLocal: number;
+  counterBrl: number;
+}
+
+interface PayerBaSummary {
+  businessAccount: string;
+  currency: string;
+  count: number;
+  totalLocal: number;
+  totalBrl: number;
+}
+
+interface TotalsSummary {
+  count: number;
+  withNetCount: number;
+  unavailableNetCount: number;
+  checkedOutCount: number;
+  poaCount: number;
+  etoCount: number;
+  matchCount: number;
+  divergentCount: number;
+  poaWithBasicRentalCount: number;
+  poaCheckedOutCount: number;
+  totalOriginalXrsBrl: number;
+  totalMarkupBaseBrl: number;
+  totalClientBrl: number;
+  totalMarkupRealBrl: number;
+  weightedMarkupPercent: number | null;
+  totalBaseComissaoBrl: number;
+  totalComissaoBrl: number;
+  totalPoaBasicRentalBrl: number;
+  totalEuropcarPoaComissaoBrl: number;
+  totalEuropcarPoaComissaoCoBrl: number;
+  totalOnlineXrsBrl: number;
+  totalCounterXrsBrl: number;
+  totalCieloPaidBrl: number;
+  totalCouponDiscountBrl: number;
+  payerByCurrency: PayerCurrencySummary[];
+  payerByBa: PayerBaSummary[];
 }
 
 const OP_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
@@ -202,7 +251,7 @@ export default function PainelComissoesXrsPage() {
   const [rateInput, setRateInput] = useState<string>("");
   const [savingRate, setSavingRate] = useState<boolean>(false);
   const [rateSavedMsg, setRateSavedMsg] = useState<string>("");
-  const [totals, setTotals] = useState<any>(null);
+  const [totals, setTotals] = useState<TotalsSummary | null>(null);
   const [totalRecordsInDb, setTotalRecordsInDb] = useState<number>(0);
 
   const [loading, setLoading] = useState<boolean>(true);
@@ -238,8 +287,11 @@ export default function PainelComissoesXrsPage() {
     totalPages: number;
   }>({ page: 1, pageSize: 25, totalItems: 0, totalPages: 1 });
 
-  // Detalhes expansíveis XRS
+  // Detalhes expansíveis XRS (carregamento sob demanda por linha)
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [breakdownsById, setBreakdownsById] = useState<Record<string, XrsBreakdown | null>>({});
+  const [loadingDetailIds, setLoadingDetailIds] = useState<Record<string, boolean>>({});
+  const [repairingRowIds, setRepairingRowIds] = useState<Record<string, boolean>>({});
 
   // Backfill histórico
   const [backfillCounts, setBackfillCounts] = useState<{
@@ -248,6 +300,7 @@ export default function PainelComissoesXrsPage() {
     pending: number;
     netUnavailable: number;
     checkedOutCount: number;
+    incomplete?: number;
   } | null>(null);
   const [backfilling, setBackfilling] = useState<boolean>(false);
   const [backfillMsg, setBackfillMsg] = useState<string>("");
@@ -392,7 +445,7 @@ export default function PainelComissoesXrsPage() {
 
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-  const runBackfill = async (mode: "pending" | "missing_xrs" | "all", useXrsFallback = false) => {
+  const runBackfill = async (mode: "pending" | "missing_xrs" | "incomplete" | "all", useXrsFallback = false) => {
     stopBackfillRef.current = false;
     setBackfilling(true);
     let processedTotal = 0;
@@ -407,7 +460,9 @@ export default function PainelComissoesXrsPage() {
         ? "pendentes (LogXRS rápido)"
         : mode === "missing_xrs"
           ? "faltantes no XRS + Check-out"
-          : "todas via LogXRS";
+          : mode === "incomplete"
+            ? "sem itens/BA (LogXRS + Split)"
+            : "todas via LogXRS";
 
     try {
       for (let i = 0; i < 400; i++) {
@@ -551,21 +606,74 @@ export default function PainelComissoesXrsPage() {
     return Math.round((base * (rateNum / 100) + Number.EPSILON) * 100) / 100;
   }, [totals, rateNum]);
 
+  const appendScreenFxParams = (params: URLSearchParams) => {
+    if (!exchangeRatesInfo?.ratesToBrl) return;
+    const pairs = Object.entries(exchangeRatesInfo.ratesToBrl)
+      .filter(([code, val]) => code !== "BRL" && typeof val === "number" && Number.isFinite(val) && val > 0)
+      .map(([code, val]) => `${code}:${Number(val)}`);
+    if (pairs.length > 0) {
+      params.set("fxRates", pairs.join(","));
+    }
+  };
+
   const exportCsv = () => {
     const params = buildFilterParams();
     params.set("commissionRate", String(rateNum));
+    appendScreenFxParams(params);
     params.set("export", "csv");
     window.location.href = `/api/admin/comissoes-xrs?${params.toString()}`;
   };
 
   const exportPoaCsv = () => {
     const params = buildFilterParams();
+    appendScreenFxParams(params);
     params.set("export", "csv_poa");
     window.location.href = `/api/admin/comissoes-xrs?${params.toString()}`;
   };
 
+  const loadRowDetail = async (id: string, force = false) => {
+    if (!force && (breakdownsById[id] !== undefined || loadingDetailIds[id])) return;
+    setLoadingDetailIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      const res = await fetch(`/api/admin/comissoes-xrs?detailId=${encodeURIComponent(id)}`);
+      if (res.ok) {
+        const d = await res.json();
+        setBreakdownsById((prev) => ({ ...prev, [id]: d?.xrsBreakdown ?? null }));
+      }
+    } catch {
+      /* silencioso */
+    } finally {
+      setLoadingDetailIds((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
   const toggleExpand = (id: string) => {
-    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+    const nextOpen = !expandedIds[id];
+    setExpandedIds((prev) => ({ ...prev, [id]: nextOpen }));
+    if (nextOpen) {
+      void loadRowDetail(id);
+    }
+  };
+
+  const repairSingleReservation = async (row: ReservationRow) => {
+    if (!row.resNumber) return;
+    setRepairingRowIds((prev) => ({ ...prev, [row.id]: true }));
+    try {
+      await fetch("/api/admin/comissoes-xrs/backfill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "incomplete",
+          resNumber: row.resNumber,
+          useXrsFallback: true,
+        }),
+      });
+      await Promise.all([loadRowDetail(row.id, true), fetchReport(false), fetchBackfillStatus()]);
+    } catch {
+      /* silencioso */
+    } finally {
+      setRepairingRowIds((prev) => ({ ...prev, [row.id]: false }));
+    }
   };
 
   const showingFrom = pagination.totalItems === 0 ? 0 : (pagination.page - 1) * pagination.pageSize + 1;
@@ -609,6 +717,16 @@ export default function PainelComissoesXrsPage() {
           >
             2. Buscar faltantes no XRS + Check-out
           </button>
+          {(backfillCounts?.incomplete ?? 0) > 0 && (
+            <button
+              onClick={() => runBackfill("incomplete", false)}
+              disabled={backfilling}
+              className="px-3.5 py-2 rounded-lg bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
+              title="Reprocessa reservas com XML incompleto (sem itens de cobrança ou divisão BA/Balcão)"
+            >
+              3. Reparar sem itens/BA ({backfillCounts?.incomplete})
+            </button>
+          )}
           {backfilling && (
             <button
               onClick={() => {
@@ -655,6 +773,11 @@ export default function PainelComissoesXrsPage() {
                 <span className="text-gray-400">
                   Sem xrsBasePrice: <strong>{backfillCounts.netUnavailable}</strong>
                 </span>
+                {(backfillCounts.incomplete ?? 0) > 0 && (
+                  <span className="text-amber-400">
+                    Sem itens/BA: <strong>{backfillCounts.incomplete}</strong>
+                  </span>
+                )}
                 <span className="text-purple-300">
                   Check-out feito (CO): <strong>{backfillCounts.checkedOutCount}</strong>
                 </span>
@@ -977,6 +1100,78 @@ export default function PainelComissoesXrsPage() {
         </div>
       )}
 
+      {/* Somatória Divisão <payerList> (Online BA × Balcão Condutor) */}
+      {totals && (
+        <div className="bg-gray-900/90 border border-gray-800 rounded-xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-gray-200">
+              Somatória Divisão &lt;payerList&gt; (Online BA × Balcão Condutor) — {totals.count} reservas filtradas
+            </span>
+            <span className="text-[11px] text-gray-400">
+              Valores convertidos pelo câmbio atual (exportados nas colunas do CSV/Excel)
+            </span>
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {/* Conta Empresarial (BA) */}
+            <div className="bg-gray-950/90 border border-teal-800/60 rounded-lg p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-teal-200">Conta Empresarial (BA · Online XRS)</span>
+                <span className="text-lg font-bold text-teal-300">{fmtBrl(totals.totalOnlineXrsBrl)}</span>
+              </div>
+              {totals.payerByCurrency.some((c) => c.onlineLocal > 0 || c.onlineBrl > 0) && (
+                <div className="flex flex-wrap gap-1.5">
+                  {totals.payerByCurrency
+                    .filter((c) => c.onlineLocal > 0 || c.onlineBrl > 0)
+                    .map((c) => (
+                      <span
+                        key={`on-${c.currency}`}
+                        className="px-2 py-0.5 rounded bg-teal-950/70 border border-teal-800/60 text-[11px] text-teal-200 font-mono"
+                      >
+                        {fmtMoney(c.onlineLocal, c.currency)} ({fmtBrl(c.onlineBrl)})
+                      </span>
+                    ))}
+                </div>
+              )}
+              {totals.payerByBa.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1 border-t border-gray-800/80">
+                  {totals.payerByBa.map((ba) => (
+                    <span
+                      key={`ba-${ba.businessAccount}-${ba.currency}`}
+                      className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-[10px] text-gray-300"
+                    >
+                      <strong className="text-teal-300">BA {ba.businessAccount}</strong>:{" "}
+                      {fmtMoney(ba.totalLocal, ba.currency)} | {fmtBrl(ba.totalBrl)} ({ba.count})
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Balcão Condutor */}
+            <div className="bg-gray-950/90 border border-amber-800/60 rounded-lg p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-amber-200">Balcão Condutor (A pagar na retirada · XRS)</span>
+                <span className="text-lg font-bold text-amber-300">{fmtBrl(totals.totalCounterXrsBrl)}</span>
+              </div>
+              {totals.payerByCurrency.some((c) => c.counterLocal > 0 || c.counterBrl > 0) && (
+                <div className="flex flex-wrap gap-1.5">
+                  {totals.payerByCurrency
+                    .filter((c) => c.counterLocal > 0 || c.counterBrl > 0)
+                    .map((c) => (
+                      <span
+                        key={`ct-${c.currency}`}
+                        className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-800/60 text-[11px] text-amber-200 font-mono"
+                      >
+                        {fmtMoney(c.counterLocal, c.currency)} ({fmtBrl(c.counterBrl)})
+                      </span>
+                    ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="bg-red-950/50 border border-red-700 text-red-200 px-4 py-3 rounded-xl text-sm flex items-center justify-between gap-3">
           <span>{error}</span>
@@ -1023,6 +1218,11 @@ export default function PainelComissoesXrsPage() {
               ) : (
                 rows.map((r) => {
                   const isOpen = !!expandedIds[r.id];
+                  const breakdown = r.xrsBreakdown ?? breakdownsById[r.id] ?? null;
+                  const isLoadingDetail = !!loadingDetailIds[r.id];
+                  const isRepairingRow = !!repairingRowIds[r.id];
+                  const isIncompleteBreakdown =
+                    !breakdown || breakdown.chargeLines.length === 0 || breakdown.payers.length === 0;
                   const opMeta = OP_STATUS_LABELS[r.operationalStatus] || {
                     label: r.operationalStatus,
                     cls: "bg-gray-800 text-gray-300 border-gray-700",
@@ -1308,52 +1508,81 @@ export default function PainelComissoesXrsPage() {
                       {isOpen && (
                         <tr className="bg-gray-950/90 border-b border-gray-800">
                           <td colSpan={10} className="p-4">
-                            {!r.xrsBreakdown ? (
-                              <div className="text-gray-400 text-xs">
-                                Nenhum XML do XRS foi carregado para esta reserva ainda. Clique em &quot;1. Carregar pendentes&quot; ou &quot;2. Buscar faltantes no XRS&quot;.
+                            {isLoadingDetail ? (
+                              <div className="text-gray-400 text-xs py-3">
+                                Carregando detalhes do XML XRS...
+                              </div>
+                            ) : !breakdown ? (
+                              <div className="flex flex-wrap items-center justify-between gap-3 text-gray-400 text-xs">
+                                <span>
+                                  Nenhum XML do XRS foi carregado para esta reserva ainda. Clique em &quot;1. Carregar pendentes&quot; ou &quot;2. Buscar faltantes no XRS&quot;.
+                                </span>
+                                {r.resNumber && (
+                                  <button
+                                    onClick={() => repairSingleReservation(r)}
+                                    disabled={isRepairingRow}
+                                    className="px-3 py-1 rounded bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    {isRepairingRow ? "Reparando..." : "Reparar XML desta reserva"}
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                                {isIncompleteBreakdown && r.resNumber && (
+                                  <div className="lg:col-span-2 flex flex-wrap items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/50 rounded-lg px-3 py-2 text-xs text-amber-200">
+                                    <span>
+                                      XML incompleto (itens &lt;chargeList&gt; ou divisão &lt;payerList&gt; ausentes). Você pode reprocessar buscando em bookReservation/XRS/checkout.
+                                    </span>
+                                    <button
+                                      onClick={() => repairSingleReservation(r)}
+                                      disabled={isRepairingRow}
+                                      className="px-3 py-1 rounded bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      {isRepairingRow ? "Reparando..." : "Reparar XML desta reserva"}
+                                    </button>
+                                  </div>
+                                )}
                                 {/* Bloco 1: Quote bruto XRS + PayerList */}
                                 <div className="bg-gray-900 border border-gray-800 rounded-lg p-3 space-y-3">
                                   <div className="flex items-center justify-between">
                                     <h3 className="font-semibold text-white text-xs">
-                                      1. Atributos Brutos do &lt;quote&gt; ({r.xrsBreakdown.source})
+                                      1. Atributos Brutos do &lt;quote&gt; ({breakdown.source})
                                     </h3>
                                     <span className="text-[10px] text-gray-400">
-                                      Status XRS: {r.xrsBreakdown.xrsStatusCode || "—"}
+                                      Status XRS: {breakdown.xrsStatusCode || "—"}
                                     </span>
                                   </div>
                                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
                                     <div className="bg-gray-950 rounded p-2">
                                       <div className="text-gray-400">xrsBasePrice (bruto)</div>
                                       <div className="font-bold text-gray-200">
-                                        {r.xrsBreakdown.quoteRaw?.xrsBasePrice || "— (ausente)"}
+                                        {breakdown.quoteRaw?.xrsBasePrice || "— (ausente)"}
                                       </div>
                                     </div>
                                     <div className="bg-gray-950 rounded p-2">
                                       <div className="text-gray-400">totalRateEstimate</div>
                                       <div className="font-bold text-blue-300">
-                                        {r.xrsBreakdown.quoteRaw?.totalRateEstimate || "—"}
+                                        {breakdown.quoteRaw?.totalRateEstimate || "—"}
                                       </div>
                                     </div>
                                     <div className="bg-gray-950 rounded p-2">
                                       <div className="text-gray-400">totalRateEstimateInBookingCurrency</div>
                                       <div className="font-bold text-white">
-                                        {r.xrsBreakdown.quoteRaw?.totalRateEstimateInBookingCurrency || "—"}
+                                        {breakdown.quoteRaw?.totalRateEstimateInBookingCurrency || "—"}
                                       </div>
                                     </div>
                                     <div className="bg-gray-950 rounded p-2">
                                       <div className="text-gray-400">currency / bookingCurrency</div>
                                       <div className="font-semibold text-gray-200">
-                                        {r.xrsBreakdown.quoteRaw?.currency || "—"} /{" "}
-                                        {r.xrsBreakdown.quoteRaw?.bookingCurrencyOfTotalRateEstimate || "—"}
+                                        {breakdown.quoteRaw?.currency || "—"} /{" "}
+                                        {breakdown.quoteRaw?.bookingCurrencyOfTotalRateEstimate || "—"}
                                       </div>
                                     </div>
                                     <div className="bg-gray-950 rounded p-2">
                                       <div className="text-gray-400">exchangeRate (XML / Atual)</div>
                                       <div className="font-semibold text-gray-200">
-                                        {r.xmlExchangeRate ?? r.xrsBreakdown.quoteRaw?.exchangeRate ?? "—"} →{" "}
+                                        {r.xmlExchangeRate ?? breakdown.quoteRaw?.exchangeRate ?? "—"} →{" "}
                                         <span className="text-emerald-300">
                                           {r.exchangeRate !== null ? r.exchangeRate.toFixed(4) : "—"}
                                         </span>
@@ -1362,8 +1591,8 @@ export default function PainelComissoesXrsPage() {
                                     <div className="bg-gray-950 rounded p-2">
                                       <div className="text-gray-400">basePrice / isPrepaid</div>
                                       <div className="font-semibold text-gray-200">
-                                        {r.xrsBreakdown.quoteRaw?.basePrice || "—"} ·{" "}
-                                        {r.xrsBreakdown.quoteRaw?.isPrepaid || "—"}
+                                        {breakdown.quoteRaw?.basePrice || "—"} ·{" "}
+                                        {breakdown.quoteRaw?.isPrepaid || "—"}
                                       </div>
                                     </div>
                                   </div>
@@ -1372,25 +1601,34 @@ export default function PainelComissoesXrsPage() {
                                     <h4 className="font-semibold text-gray-300 text-[11px] mb-1.5">
                                       2. Divisão &lt;payerList&gt; (Online BA × Balcão Condutor)
                                     </h4>
-                                    {r.xrsBreakdown.payers.length === 0 ? (
+                                    {breakdown.payers.length === 0 ? (
                                       <div className="text-[11px] text-gray-500">Sem payerList no XML.</div>
                                     ) : (
                                       <div className="space-y-1">
-                                        {r.xrsBreakdown.payers.map((p, idx) => (
-                                          <div
-                                            key={idx}
-                                            className="flex items-center justify-between bg-gray-950 rounded px-2.5 py-1.5 text-[11px]"
-                                          >
-                                            <span>
-                                              {p.side === "online"
-                                                ? `Conta Empresarial (BA ${p.businessAccount})`
-                                                : `Balcão Condutor (${p.dvrName || "Driver"})`}
-                                            </span>
-                                            <span className="font-semibold text-white">
-                                              {fmtMoney(p.dueLocal, r.netCurrency)} | {fmtBrl(p.dueBrl)}
-                                            </span>
-                                          </div>
-                                        ))}
+                                        {breakdown.payers.map((p, idx) => {
+                                          const liveDueBrl =
+                                            r.exchangeRateIsLive &&
+                                            r.exchangeRate &&
+                                            r.netCurrency &&
+                                            r.netCurrency !== "BRL"
+                                              ? Math.round((p.dueLocal * r.exchangeRate + Number.EPSILON) * 100) / 100
+                                              : p.dueBrl;
+                                          return (
+                                            <div
+                                              key={idx}
+                                              className="flex items-center justify-between bg-gray-950 rounded px-2.5 py-1.5 text-[11px]"
+                                            >
+                                              <span>
+                                                {p.side === "online"
+                                                  ? `Conta Empresarial (BA ${p.businessAccount})`
+                                                  : `Balcão Condutor (${p.dvrName || "Driver"})`}
+                                              </span>
+                                              <span className="font-semibold text-white">
+                                                {fmtMoney(p.dueLocal, r.netCurrency)} | {fmtBrl(liveDueBrl)}
+                                              </span>
+                                            </div>
+                                          );
+                                        })}
                                       </div>
                                     )}
                                   </div>
@@ -1399,17 +1637,24 @@ export default function PainelComissoesXrsPage() {
                                 {/* Bloco 2: ChargeLines separadas */}
                                 <div className="bg-gray-900 border border-gray-800 rounded-lg p-3 space-y-2">
                                   <h3 className="font-semibold text-white text-xs">
-                                    3. Linhas de Cobrança &lt;chargeList&gt; ({r.xrsBreakdown.chargeLines.length})
+                                    3. Linhas de Cobrança &lt;chargeList&gt; ({breakdown.chargeLines.length})
                                   </h3>
-                                  {r.xrsBreakdown.chargeLines.length === 0 ? (
+                                  {breakdown.chargeLines.length === 0 ? (
                                     <div className="text-[11px] text-gray-500">Sem chargeLines registradas.</div>
                                   ) : (
                                     <div className="max-h-56 overflow-y-auto divide-y divide-gray-800 text-[11px]">
-                                      {r.xrsBreakdown.chargeLines.map((cl, idx) => {
+                                      {breakdown.chargeLines.map((cl, idx) => {
                                         const isPoaBasicRentalLine =
                                           r.isPoa &&
                                           (String(cl.chrgTy || "").trim() === "00001" ||
                                             /^basic\s+rental$/i.test(String(cl.chrgTyDesc || "").trim()));
+                                        const clLiveBrl =
+                                          r.exchangeRateIsLive &&
+                                          r.exchangeRate &&
+                                          r.netCurrency &&
+                                          r.netCurrency !== "BRL"
+                                            ? Math.round((cl.price * r.exchangeRate + Number.EPSILON) * 100) / 100
+                                            : cl.priceInBookingCurrency;
                                         return (
                                           <div
                                             key={idx}
@@ -1441,7 +1686,7 @@ export default function PainelComissoesXrsPage() {
                                               )}
                                             </div>
                                             <div className="text-right whitespace-nowrap font-mono">
-                                              {fmtMoney(cl.price, r.netCurrency)} · {fmtBrl(cl.priceInBookingCurrency)}
+                                              {fmtMoney(cl.price, r.netCurrency)} · {fmtBrl(clLiveBrl)}
                                             </div>
                                           </div>
                                         );
@@ -1458,12 +1703,12 @@ export default function PainelComissoesXrsPage() {
                                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px]">
                                     <div className="bg-gray-950 rounded p-2.5">
                                       <div className="font-semibold text-emerald-300 mb-1.5">
-                                        Inclusas type=&quot;I&quot; ({r.xrsBreakdown.includedInsurances.length})
+                                        Inclusas type=&quot;I&quot; ({breakdown.includedInsurances.length})
                                       </div>
-                                      {r.xrsBreakdown.includedInsurances.length === 0 ? (
+                                      {breakdown.includedInsurances.length === 0 ? (
                                         <div className="text-gray-500">Nenhuma</div>
                                       ) : (
-                                        r.xrsBreakdown.includedInsurances.map((ins, i) => (
+                                        breakdown.includedInsurances.map((ins, i) => (
                                           <div key={i} className="border-t border-gray-800/70 py-1">
                                             <div className="font-semibold text-white">{ins.code}</div>
                                             <div className="text-gray-400">
@@ -1477,12 +1722,12 @@ export default function PainelComissoesXrsPage() {
 
                                     <div className="bg-gray-950 rounded p-2.5">
                                       <div className="font-semibold text-blue-300 mb-1.5">
-                                        Mandatórias type=&quot;M&quot; ({r.xrsBreakdown.mandatoryInsurances.length})
+                                        Mandatórias type=&quot;M&quot; ({breakdown.mandatoryInsurances.length})
                                       </div>
-                                      {r.xrsBreakdown.mandatoryInsurances.length === 0 ? (
+                                      {breakdown.mandatoryInsurances.length === 0 ? (
                                         <div className="text-gray-500">Nenhuma</div>
                                       ) : (
-                                        r.xrsBreakdown.mandatoryInsurances.map((ins, i) => (
+                                        breakdown.mandatoryInsurances.map((ins, i) => (
                                           <div key={i} className="border-t border-gray-800/70 py-1">
                                             <div className="font-semibold text-white">
                                               {ins.code} {ins.descr ? `— ${ins.descr}` : ""}
@@ -1501,12 +1746,12 @@ export default function PainelComissoesXrsPage() {
 
                                     <div className="bg-gray-950 rounded p-2.5 border border-amber-500/30">
                                       <div className="font-semibold text-amber-300 mb-1.5">
-                                        Opcionais type=&quot;O&quot; ({r.xrsBreakdown.optionalInsurances.length}) — NÃO entram no Net/Total
+                                        Opcionais type=&quot;O&quot; ({breakdown.optionalInsurances.length}) — NÃO entram no Net/Total
                                       </div>
-                                      {r.xrsBreakdown.optionalInsurances.length === 0 ? (
+                                      {breakdown.optionalInsurances.length === 0 ? (
                                         <div className="text-gray-500">Nenhum opcional</div>
                                       ) : (
-                                        r.xrsBreakdown.optionalInsurances.map((ins, i) => (
+                                        breakdown.optionalInsurances.map((ins, i) => (
                                           <div key={i} className="border-t border-gray-800/70 py-1">
                                             <div className="font-semibold text-white">
                                               {ins.code} {ins.descr ? `— ${ins.descr}` : ""}
@@ -1524,13 +1769,13 @@ export default function PainelComissoesXrsPage() {
                                     </div>
                                   </div>
 
-                                  {r.xrsBreakdown.equipments && r.xrsBreakdown.equipments.length > 0 && (
+                                  {breakdown.equipments && breakdown.equipments.length > 0 && (
                                     <div className="pt-2 border-t border-gray-800">
                                       <div className="font-semibold text-gray-300 text-[11px] mb-1">
-                                        5. Equipamentos &lt;equipmentList&gt; ({r.xrsBreakdown.equipments.length})
+                                        5. Equipamentos &lt;equipmentList&gt; ({breakdown.equipments.length})
                                       </div>
                                       <div className="flex flex-wrap gap-2">
-                                        {r.xrsBreakdown.equipments.map((eq, i) => (
+                                        {breakdown.equipments.map((eq, i) => (
                                           <div key={i} className="bg-gray-950 rounded px-2.5 py-1.5 text-[11px]">
                                             <strong className="text-white">
                                               {eq.qty}x {eq.code}
@@ -1595,8 +1840,9 @@ export default function PainelComissoesXrsPage() {
                     </div>
                   </td>
                   <td className="py-3 px-3 text-[11px] font-normal text-gray-300">
-                    Cielo: <strong className="text-white">{fmtBrl(totals.totalCieloPaidBrl)}</strong> · Balcão:{" "}
-                    <strong className="text-white">{fmtBrl(totals.totalCounterXrsBrl)}</strong>
+                    BA (XRS): <strong className="text-teal-300">{fmtBrl(totals.totalOnlineXrsBrl)}</strong> · Balcão:{" "}
+                    <strong className="text-amber-300">{fmtBrl(totals.totalCounterXrsBrl)}</strong> · Cielo:{" "}
+                    <strong className="text-white">{fmtBrl(totals.totalCieloPaidBrl)}</strong>
                   </td>
                 </tr>
               </tfoot>

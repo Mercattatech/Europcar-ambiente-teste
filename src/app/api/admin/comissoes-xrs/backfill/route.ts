@@ -4,10 +4,15 @@ import prisma from '@/lib/prisma';
 import { checkAdmin } from '@/lib/checkAdmin';
 import { readBooking } from '@/lib/europcar/xrsClient';
 import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
-import { invalidateAllComissoesCaches } from '@/lib/commissions/commissionsCache';
+import {
+  getCachedBackfillCounts,
+  invalidateAllComissoesCaches,
+  setCachedBackfillCounts,
+} from '@/lib/commissions/commissionsCache';
 import {
   extractXrsNetFromReservationNode,
   extractXrsNetFromXml,
+  reconstructBreakdownFromPaymentSplit,
   toPrismaXrsNetData,
   type ExtractedXrsNetResult,
 } from '@/lib/commissions/xrsNetExtractor';
@@ -17,7 +22,28 @@ export const maxDuration = 120;
 
 const MAX_BATCH_MS = 14_000;
 
-export async function GET() {
+function scoreBreakdown(r: ExtractedXrsNetResult | null | undefined): number {
+  if (!r) return 0;
+  return (
+    (r.breakdown.chargeLines.length > 0 ? 4 : 0) +
+    (r.breakdown.payers.length > 0 ? 2 : 0) +
+    (r.hasValidNet ? 1 : 0)
+  );
+}
+
+function parseCustomerDataSafe(cd: any): any {
+  if (!cd) return {};
+  if (typeof cd === 'string') {
+    try {
+      return JSON.parse(cd);
+    } catch {
+      return {};
+    }
+  }
+  return cd;
+}
+
+export async function GET(request: Request) {
   if (!(await checkAdmin())) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
@@ -25,7 +51,23 @@ export async function GET() {
   try {
     await ensureXrsNetColumns();
 
-    // 1 única query SQL agregada (5x mais rápida que 5 count() separados)
+    const { searchParams } = new URL(request.url);
+    const fresh = searchParams.get('fresh') === '1';
+    if (!fresh) {
+      const cached = getCachedBackfillCounts<{
+        total: number;
+        withNet: number;
+        pending: number;
+        netUnavailable: number;
+        checkedOutCount: number;
+        incomplete: number;
+      }>();
+      if (cached) {
+        return NextResponse.json(cached);
+      }
+    }
+
+    // 1 única query SQL agregada (5x mais rápida que múltiplos count() separados)
     const [row] = await prisma.$queryRaw<
       Array<{
         total: number;
@@ -33,6 +75,7 @@ export async function GET() {
         pending: number;
         netUnavailable: number;
         checkedOutCount: number;
+        incomplete: number;
       }>
     >`
       SELECT
@@ -40,18 +83,30 @@ export async function GET() {
         COUNT(*) FILTER (WHERE "net_amount" IS NOT NULL)::int AS "withNet",
         COUNT(*) FILTER (WHERE "xrs_quote_breakdown" IS NULL)::int AS pending,
         COUNT(*) FILTER (WHERE "net_amount" IS NULL AND "xrs_quote_breakdown" IS NOT NULL)::int AS "netUnavailable",
-        COUNT(*) FILTER (WHERE "operationalStatus" = 'CO')::int AS "checkedOutCount"
+        COUNT(*) FILTER (WHERE "operationalStatus" = 'CO')::int AS "checkedOutCount",
+        COUNT(*) FILTER (
+          WHERE "xrs_quote_breakdown" IS NOT NULL
+            AND COALESCE("xrs_quote_breakdown"->>'source', '') <> 'NOT_FOUND'
+            AND (
+              jsonb_array_length(CASE WHEN jsonb_typeof("xrs_quote_breakdown"->'chargeLines') = 'array' THEN "xrs_quote_breakdown"->'chargeLines' ELSE '[]'::jsonb END) = 0
+              OR jsonb_array_length(CASE WHEN jsonb_typeof("xrs_quote_breakdown"->'payers') = 'array' THEN "xrs_quote_breakdown"->'payers' ELSE '[]'::jsonb END) = 0
+            )
+        )::int AS incomplete
       FROM "LocalReservation"
       WHERE "resNumber" IS NOT NULL
     `;
 
-    return NextResponse.json({
+    const payload = {
       total: Number(row?.total || 0),
       withNet: Number(row?.withNet || 0),
       pending: Number(row?.pending || 0),
       netUnavailable: Number(row?.netUnavailable || 0),
       checkedOutCount: Number(row?.checkedOutCount || 0),
-    });
+      incomplete: Number(row?.incomplete || 0),
+    };
+    setCachedBackfillCounts(payload);
+
+    return NextResponse.json(payload);
   } catch (error: any) {
     console.error('[comissoes-xrs/backfill GET] Erro:', error);
     return NextResponse.json({ error: 'Erro ao contar pendências de backfill XRS' }, { status: 500 });
@@ -70,8 +125,15 @@ export async function POST(request: Request) {
 
     const body = await request.json().catch(() => ({}));
     const rawMode = String(body?.mode || 'pending');
-    const mode: 'pending' | 'missing_xrs' | 'all' =
-      rawMode === 'all' ? 'all' : rawMode === 'missing_xrs' ? 'missing_xrs' : 'pending';
+    const mode: 'pending' | 'missing_xrs' | 'incomplete' | 'all' =
+      rawMode === 'all'
+        ? 'all'
+        : rawMode === 'missing_xrs'
+          ? 'missing_xrs'
+          : rawMode === 'incomplete'
+            ? 'incomplete'
+            : 'pending';
+    const targetResNumber = typeof body?.resNumber === 'string' && body.resNumber.trim() ? body.resNumber.trim() : null;
 
     const defaultFallback = mode === 'missing_xrs';
     const useXrsFallback = body?.useXrsFallback !== undefined ? !!body.useXrsFallback : defaultFallback;
@@ -79,44 +141,119 @@ export async function POST(request: Request) {
     const batchSize = Math.min(25, Math.max(1, Number(body?.batchSize) || defaultBatchSize));
     const offset = Math.max(0, Number(body?.offset) || 0);
 
-    const whereClause: Prisma.LocalReservationWhereInput =
-      mode === 'pending'
-        ? { resNumber: { not: null }, xrsQuoteBreakdown: { equals: Prisma.DbNull } }
-        : mode === 'missing_xrs'
-          ? { resNumber: { not: null }, netAmount: null }
-          : { resNumber: { not: null } };
+    let totalMatching = 0;
+    let batch: Array<{
+      id: string;
+      resNumber: string | null;
+      status: string;
+      operationalStatus: string | null;
+      netAmount: any;
+      customerData: any;
+      xrsQuoteBreakdown: any;
+    }> = [];
 
-    const totalMatching = await prisma.localReservation.count({ where: whereClause });
-    const useOffset = mode !== 'pending';
-    const batch = await prisma.localReservation.findMany({
-      where: whereClause,
-      orderBy: { createdAt: 'desc' },
-      skip: useOffset ? offset : 0,
-      take: batchSize,
-      select: {
-        id: true,
-        resNumber: true,
-        status: true,
-        operationalStatus: true,
-        netAmount: true,
-      },
-    });
+    if (targetResNumber) {
+      batch = await prisma.localReservation.findMany({
+        where: { resNumber: targetResNumber },
+        orderBy: { createdAt: 'desc' },
+        take: 1,
+        select: {
+          id: true,
+          resNumber: true,
+          status: true,
+          operationalStatus: true,
+          netAmount: true,
+          customerData: true,
+          xrsQuoteBreakdown: true,
+        },
+      });
+      totalMatching = batch.length;
+    } else if (mode === 'incomplete') {
+      const [cntRow] = await prisma.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS cnt
+        FROM "LocalReservation"
+        WHERE "resNumber" IS NOT NULL
+          AND "xrs_quote_breakdown" IS NOT NULL
+          AND COALESCE("xrs_quote_breakdown"->>'source', '') <> 'NOT_FOUND'
+          AND (
+            jsonb_array_length(CASE WHEN jsonb_typeof("xrs_quote_breakdown"->'chargeLines') = 'array' THEN "xrs_quote_breakdown"->'chargeLines' ELSE '[]'::jsonb END) = 0
+            OR jsonb_array_length(CASE WHEN jsonb_typeof("xrs_quote_breakdown"->'payers') = 'array' THEN "xrs_quote_breakdown"->'payers' ELSE '[]'::jsonb END) = 0
+          )
+      `;
+      totalMatching = Number(cntRow?.cnt || 0);
+      const idRows = await prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id
+        FROM "LocalReservation"
+        WHERE "resNumber" IS NOT NULL
+          AND "xrs_quote_breakdown" IS NOT NULL
+          AND COALESCE("xrs_quote_breakdown"->>'source', '') <> 'NOT_FOUND'
+          AND (
+            jsonb_array_length(CASE WHEN jsonb_typeof("xrs_quote_breakdown"->'chargeLines') = 'array' THEN "xrs_quote_breakdown"->'chargeLines' ELSE '[]'::jsonb END) = 0
+            OR jsonb_array_length(CASE WHEN jsonb_typeof("xrs_quote_breakdown"->'payers') = 'array' THEN "xrs_quote_breakdown"->'payers' ELSE '[]'::jsonb END) = 0
+          )
+        ORDER BY "createdAt" DESC
+        LIMIT ${batchSize}
+        OFFSET ${offset}
+      `;
+      const ids = idRows.map((r) => r.id);
+      if (ids.length > 0) {
+        const fetched = await prisma.localReservation.findMany({
+          where: { id: { in: ids } },
+          select: {
+            id: true,
+            resNumber: true,
+            status: true,
+            operationalStatus: true,
+            netAmount: true,
+            customerData: true,
+            xrsQuoteBreakdown: true,
+          },
+        });
+        const byId = new Map(fetched.map((f) => [f.id, f]));
+        batch = ids.map((id) => byId.get(id)!).filter(Boolean);
+      }
+    } else {
+      const whereClause: Prisma.LocalReservationWhereInput =
+        mode === 'pending'
+          ? { resNumber: { not: null }, xrsQuoteBreakdown: { equals: Prisma.DbNull } }
+          : mode === 'missing_xrs'
+            ? { resNumber: { not: null }, netAmount: null }
+            : { resNumber: { not: null } };
+
+      totalMatching = await prisma.localReservation.count({ where: whereClause });
+      const useOffset = mode !== 'pending';
+      batch = await prisma.localReservation.findMany({
+        where: whereClause,
+        orderBy: { createdAt: 'desc' },
+        skip: useOffset ? offset : 0,
+        take: batchSize,
+        select: {
+          id: true,
+          resNumber: true,
+          status: true,
+          operationalStatus: true,
+          netAmount: true,
+          customerData: true,
+          xrsQuoteBreakdown: true,
+        },
+      });
+    }
 
     const batchResNumbers = Array.from(
       new Set(batch.map((r) => String(r.resNumber || '').trim()).filter(Boolean))
     );
 
-    // Busca bookReservation separadamente primeiro para nunca ser expulso por centenas de search.searchbyid
+    // Busca mutações (bookReservation/modifyReservation) separadamente primeiro para nunca ser expulso por centenas de search.searchbyid
     const logsByRes = new Map<string, Array<{ action: string; xmlResponse: string }>>();
     if (batchResNumbers.length > 0 && mode !== 'missing_xrs') {
       const bookLogs = await prisma.logXRS.findMany({
         where: {
-          action: 'bookReservation',
+          action: { in: ['bookReservation', 'modifyReservation'] },
           hasError: false,
           OR: batchResNumbers.map((rn) => ({ xmlResponse: { contains: rn } })),
         },
         orderBy: { createdAt: 'desc' },
-        take: batchResNumbers.length * 2,
+        take: batchResNumbers.length * 5,
         select: { action: true, xmlResponse: true },
       });
 
@@ -152,6 +289,7 @@ export async function POST(request: Request) {
     let processedCount = 0;
     let filledFromLog = 0;
     let filledFromXrs = 0;
+    let repairedIncomplete = 0;
     let markedUnavailable = 0;
     let checkoutSynced = 0;
     let timedOut = false;
@@ -180,25 +318,31 @@ export async function POST(request: Request) {
       let sourceUsed: 'LOG_XRS' | 'XRS_SEARCHBYID' | null = null;
 
       try {
-        // 1. Preferencial: buscar no cache em memória do lote do LogXRS
+        // 1. Preferencial: buscar no cache em memória do lote do LogXRS, escolhendo o candidato com score mais completo
         const sortedLogs = logsByRes.get(resNumber) || [];
-        let fallbackLogNoBase: ExtractedXrsNetResult | null = null;
+        let bestLog: ExtractedXrsNetResult | null = null;
+        let bestLogScore = 0;
 
         for (const log of sortedLogs) {
           const parsed = await extractXrsNetFromXml(log.xmlResponse, resNumber, 'LOG_XRS');
           if (!parsed) continue;
-          if (parsed.hasValidNet) {
-            extracted = parsed;
-            sourceUsed = 'LOG_XRS';
-            break;
+          const sc = scoreBreakdown(parsed);
+          if (!bestLog || sc > bestLogScore) {
+            bestLog = parsed;
+            bestLogScore = sc;
           }
-          if (!fallbackLogNoBase) {
-            fallbackLogNoBase = parsed;
+          if (sc >= 7) {
+            break;
           }
         }
 
-        // 2. Fallback: consultar search.searchbyid no XRS apenas quando não achou NET no LogXRS (respeitando budget de tempo)
-        if (!extracted && useXrsFallback && Date.now() - startedAt < MAX_BATCH_MS) {
+        if (bestLog && (bestLogScore >= 6 || !useXrsFallback)) {
+          extracted = bestLog;
+          sourceUsed = 'LOG_XRS';
+        }
+
+        // 2. Fallback: consultar search.searchbyid no XRS quando não achou completo no LogXRS (respeitando budget de tempo)
+        if ((!extracted || bestLogScore < 6) && useXrsFallback && Date.now() - startedAt < MAX_BATCH_MS) {
           const xrs = await readBooking(resNumber);
           if (xrs.found) {
             if (xrs.xrsStatusCode && xrs.xrsStatusCode !== row.operationalStatus) {
@@ -206,7 +350,8 @@ export async function POST(request: Request) {
             }
             if (xrs.reservationNode) {
               const fromXrs = extractXrsNetFromReservationNode(xrs.reservationNode, 'XRS_SEARCHBYID');
-              if (fromXrs && (fromXrs.hasValidNet || !fallbackLogNoBase)) {
+              const xrsScore = scoreBreakdown(fromXrs);
+              if (fromXrs && (!bestLog || xrsScore > bestLogScore || (xrsScore === bestLogScore && fromXrs.hasValidNet))) {
                 extracted = fromXrs;
                 sourceUsed = 'XRS_SEARCHBYID';
               }
@@ -214,14 +359,68 @@ export async function POST(request: Request) {
           }
         }
 
-        if (!extracted && fallbackLogNoBase) {
-          extracted = fallbackLogNoBase;
+        if (!extracted && bestLog) {
+          extracted = bestLog;
           sourceUsed = 'LOG_XRS';
         }
 
+        // Preserva NET/quote existentes se o XML recuperado veio incompleto ou ausente em mode=incomplete
+        const existingBd =
+          row.xrsQuoteBreakdown && typeof row.xrsQuoteBreakdown === 'object' ? (row.xrsQuoteBreakdown as any) : null;
+        if (!extracted && existingBd && existingBd.quoteRaw) {
+          extracted = {
+            hasValidNet: Boolean(existingBd.netAvailable),
+            netAmount: row.netAmount !== null && row.netAmount !== undefined ? Number(row.netAmount) : null,
+            netCurrency: existingBd.quoteRaw?.currency ?? null,
+            markupAmount: null,
+            exchangeRate: existingBd.quoteRaw?.exchangeRate ? Number(existingBd.quoteRaw.exchangeRate) : null,
+            totalAmount: existingBd.quoteRaw?.totalRateEstimate ? Number(existingBd.quoteRaw.totalRateEstimate) : null,
+            totalAmountBrl: existingBd.quoteRaw?.totalRateEstimateInBookingCurrency
+              ? Number(existingBd.quoteRaw.totalRateEstimateInBookingCurrency)
+              : null,
+            netBrl: null,
+            markupBrl: null,
+            markupPercent: null,
+            xrsStatusCode: existingBd.xrsStatusCode ?? null,
+            breakdown: existingBd,
+          };
+          sourceUsed = existingBd.source || 'LOG_XRS';
+        }
+
         if (extracted) {
+          // 3. Se chargeLines ou payers ainda vieram vazios no XML, completar com customerData.paymentSplit
+          const missingCharges = extracted.breakdown.chargeLines.length === 0;
+          const missingPayers = extracted.breakdown.payers.length === 0;
+          if (missingCharges || missingPayers) {
+            const parsedCd = parseCustomerDataSafe(row.customerData);
+            if (parsedCd?.paymentSplit) {
+              const cid = String(parsedCd?.booking?.contractID || '').trim();
+              const recovered = reconstructBreakdownFromPaymentSplit({
+                paymentSplit: parsedCd.paymentSplit,
+                contractID: cid || null,
+                isZeroExcess: cid === '56935495',
+                customerName: `${parsedCd?.nome || ''} ${parsedCd?.sobrenome || ''}`.trim() || null,
+              });
+              if (missingCharges && recovered.chargeLines.length > 0) {
+                extracted.breakdown.chargeLines = recovered.chargeLines;
+              }
+              if (missingPayers && recovered.payers.length > 0) {
+                extracted.breakdown.payers = recovered.payers;
+                extracted.breakdown.onlineDueLocal = extracted.breakdown.onlineDueLocal ?? recovered.onlineDueLocal;
+                extracted.breakdown.onlineDueBrl = extracted.breakdown.onlineDueBrl ?? recovered.onlineDueBrl;
+                extracted.breakdown.counterDueLocal = extracted.breakdown.counterDueLocal ?? recovered.counterDueLocal;
+                extracted.breakdown.counterDueBrl = extracted.breakdown.counterDueBrl ?? recovered.counterDueBrl;
+              }
+            }
+          }
+
+          const prismaNetData =
+            mode === 'incomplete' && row.netAmount !== null && !extracted.hasValidNet
+              ? { xrsQuoteBreakdown: extracted.breakdown as any }
+              : toPrismaXrsNetData(extracted);
+
           const updateData: any = {
-            ...toPrismaXrsNetData(extracted),
+            ...prismaNetData,
             ...(syncedOpStatus ? { operationalStatus: syncedOpStatus } : {}),
           };
           await prisma.localReservation.update({
@@ -229,6 +428,9 @@ export async function POST(request: Request) {
             data: updateData,
           });
           if (syncedOpStatus) checkoutSynced += 1;
+          if (extracted.breakdown.chargeLines.length > 0 && extracted.breakdown.payers.length > 0) {
+            repairedIncomplete += 1;
+          }
 
           if (extracted.hasValidNet) {
             if (sourceUsed === 'LOG_XRS') filledFromLog += 1;
@@ -317,13 +519,17 @@ export async function POST(request: Request) {
         ? 0
         : mode === 'missing_xrs'
           ? offset + Math.max(0, processedCount - filledTotal)
-          : offset + processedCount;
+          : mode === 'incomplete'
+            ? offset + Math.max(0, processedCount - repairedIncomplete)
+            : offset + processedCount;
     const remaining =
       mode === 'pending'
         ? Math.max(0, totalMatching - processedCount)
         : mode === 'missing_xrs'
           ? Math.max(0, totalMatching - filledTotal - nextOffset)
-          : Math.max(0, totalMatching - nextOffset);
+          : mode === 'incomplete'
+            ? Math.max(0, totalMatching - repairedIncomplete - nextOffset)
+            : Math.max(0, totalMatching - nextOffset);
 
     return NextResponse.json({
       mode,
