@@ -31,11 +31,18 @@ import {
 import {
   makeAbandonmentEventId,
   makeCheckoutEventId,
+  makeOutboxDedupeKey,
   makePurchaseEventId,
   makeReservationEventId,
   signConversionToken,
   verifyConversionToken,
 } from '../src/lib/tracking/eventId.ts';
+import {
+  BROWSER_GTM_RESERVATION_DESTINATION,
+  EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+  evaluateEuropcarReservationConfirmed,
+  makeEuropcarReservationEventId,
+} from '../src/lib/tracking/reservationConfirmedEvent.ts';
 import {
   evaluatePurchaseEligibility,
   hashEmailForCapi,
@@ -582,4 +589,228 @@ test('24. Verificação Search Console via GTM SSR: presente em páginas públic
 
   const googleTagsSrc = fs.readFileSync(new URL('../src/components/GoogleTags.tsx', import.meta.url), 'utf8');
   assert.ok(googleTagsSrc.includes('data-gtm-id="${gtmId}"'), 'GoogleTags deve deduplicar GTM SSR');
+});
+
+test('25. europcar_reservation_confirmed online (Cartão/PIX) envia ID estável, minor unit inteira, moeda e zero PII', () => {
+  const creditOk = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991111',
+    paymentMethod: 'CREDIT',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    operationalStatus: 'S',
+    cieloPaymentStatus: 2,
+    amountMinor: 74672,
+    currency: 'brl',
+    isSandbox: false,
+  });
+
+  assert.equal(creditOk.eligible, true);
+  assert.equal(creditOk.reason, 'ONLINE_CONFIRMED_WITH_VALUE');
+  assert.equal(creditOk.eventId, 'reserva_1209991111');
+  assert.equal(makeEuropcarReservationEventId('1209991111'), 'reserva_1209991111');
+  assert.deepEqual(creditOk.payload, {
+    event: EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+    reservation_id: '1209991111',
+    reservation_value_minor: 74672,
+    reservation_currency: 'BRL',
+  });
+  assert.deepEqual(Object.keys(creditOk.payload).sort(), [
+    'event',
+    'reservation_currency',
+    'reservation_id',
+    'reservation_value_minor',
+  ]);
+
+  const pixOk = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991112',
+    paymentMethod: 'PIX',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    operationalStatus: 'S',
+    cieloPaymentStatus: 2,
+    amountMinor: 15000,
+    currency: 'EUR',
+  });
+  assert.equal(pixOk.eligible, true);
+  assert.deepEqual(pixOk.payload, {
+    event: 'europcar_reservation_confirmed',
+    reservation_id: '1209991112',
+    reservation_value_minor: 15000,
+    reservation_currency: 'EUR',
+  });
+});
+
+test('26. europcar_reservation_confirmed omite valor e moeda se faltarem ou forem inválidos', () => {
+  const missingVal = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991113',
+    paymentMethod: 'CREDIT',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    cieloPaymentStatus: 2,
+    amountMinor: 0,
+    currency: 'BRL',
+  });
+  assert.equal(missingVal.eligible, true);
+  assert.equal(missingVal.reason, 'ONLINE_CONFIRMED_WITHOUT_TRUSTED_VALUE');
+  assert.deepEqual(missingVal.payload, {
+    event: 'europcar_reservation_confirmed',
+    reservation_id: '1209991113',
+  });
+
+  const floatVal = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991114',
+    paymentMethod: 'PIX',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    cieloPaymentStatus: 2,
+    amountMinor: 746.72,
+    currency: 'BRL',
+  });
+  assert.equal(floatVal.eligible, true);
+  assert.equal('reservation_value_minor' in floatVal.payload, false);
+  assert.equal('reservation_currency' in floatVal.payload, false);
+
+  const badCurrency = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991115',
+    paymentMethod: 'CREDIT',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    cieloPaymentStatus: 2,
+    amountMinor: 74672,
+    currency: '',
+  });
+  assert.equal(badCurrency.eligible, true);
+  assert.equal('reservation_value_minor' in badCurrency.payload, false);
+  assert.equal('reservation_currency' in badCurrency.payload, false);
+});
+
+test('27. europcar_reservation_confirmed balcão (BALCAO) omite valor/moeda (não é receita recebida)', () => {
+  const balcaoOk = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991116',
+    paymentMethod: 'BALCAO',
+    reservationStatus: 'CONFIRMED_NON_PREPAID',
+    operationalStatus: 'S',
+    amountMinor: 120000,
+    currency: 'BRL',
+  });
+  assert.equal(balcaoOk.eligible, true);
+  assert.equal(balcaoOk.reason, 'COUNTER_CONFIRMED_NO_RECEIVED_REVENUE');
+  assert.equal(balcaoOk.eventId, 'reserva_1209991116');
+  assert.deepEqual(balcaoOk.payload, {
+    event: 'europcar_reservation_confirmed',
+    reservation_id: '1209991116',
+  });
+});
+
+test('28. europcar_reservation_confirmed bloqueia pendentes, autorizadas sem captura e canceladas', () => {
+  const pendingPix = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991117',
+    paymentMethod: 'PIX',
+    reservationStatus: 'PENDING_PIX',
+    amountMinor: 50000,
+    currency: 'BRL',
+  });
+  assert.equal(pendingPix.eligible, false);
+  assert.equal(pendingPix.reason, 'RESERVATION_PENDING');
+
+  const onReq = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991118',
+    paymentMethod: 'BALCAO',
+    reservationStatus: 'ON_REQUEST',
+    operationalStatus: 'R',
+  });
+  assert.equal(onReq.eligible, false);
+  assert.equal(onReq.reason, 'RESERVATION_PENDING');
+
+  const authOnly = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991119',
+    paymentMethod: 'CREDIT',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    cieloPaymentStatus: 1,
+    amountMinor: 50000,
+    currency: 'BRL',
+  });
+  assert.equal(authOnly.eligible, false);
+  assert.equal(authOnly.reason, 'PAYMENT_AUTHORIZED_NOT_CAPTURED');
+
+  for (const st of ['CANCELLED', 'CANCELLED_GREENWAY', 'ON_REQUEST_REJECTED']) {
+    const cancelled = evaluateEuropcarReservationConfirmed({
+      reservationId: '1209991120',
+      paymentMethod: 'CREDIT',
+      reservationStatus: st,
+      amountMinor: 50000,
+      currency: 'BRL',
+    });
+    assert.equal(cancelled.eligible, false);
+    assert.equal(cancelled.reason, 'RESERVATION_CANCELLED_OR_REJECTED');
+  }
+
+  for (const op of ['CC', 'CP', 'TD', 'NS']) {
+    const cancelledOp = evaluateEuropcarReservationConfirmed({
+      reservationId: '1209991121',
+      paymentMethod: 'BALCAO',
+      reservationStatus: 'CONFIRMED_NON_PREPAID',
+      operationalStatus: op,
+    });
+    assert.equal(cancelledOp.eligible, false);
+    assert.equal(cancelledOp.reason, 'RESERVATION_CANCELLED_OR_REJECTED');
+  }
+
+  const declined = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991122',
+    paymentMethod: 'CREDIT',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    cieloPaymentStatus: 3,
+    amountMinor: 50000,
+    currency: 'BRL',
+  });
+  assert.equal(declined.eligible, false);
+  assert.equal(declined.reason, 'PAYMENT_NOT_CONFIRMED');
+});
+
+test('29. Sandbox em homologação vs produção e isolamento de dedupeKey', () => {
+  const prodBlocked = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991123',
+    paymentMethod: 'CREDIT',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    cieloPaymentStatus: 2,
+    amountMinor: 50000,
+    currency: 'BRL',
+    isSandbox: true,
+    allowSandbox: false,
+  });
+  assert.equal(prodBlocked.eligible, false);
+  assert.equal(prodBlocked.reason, 'SANDBOX_BLOCKED_IN_PRODUCTION');
+
+  const homologAllowed = evaluateEuropcarReservationConfirmed({
+    reservationId: '1209991123',
+    paymentMethod: 'CREDIT',
+    reservationStatus: 'CONFIRMED_PREPAID',
+    cieloPaymentStatus: 2,
+    amountMinor: 50000,
+    currency: 'BRL',
+    isSandbox: true,
+    allowSandbox: true,
+  });
+  assert.equal(homologAllowed.eligible, true);
+
+  // Tags antigas continuam bloqueando sandbox intactas
+  const legacyPurchase = evaluatePurchaseEligibility({
+    paymentMethod: 'CREDIT',
+    cieloPaymentStatus: 2,
+    reservationStatus: 'CONFIRMED_PREPAID',
+    amountInCents: 50000,
+    isSandbox: true,
+  });
+  assert.equal(legacyPurchase.eligibleForPurchase, false);
+  assert.equal(legacyPurchase.reason, 'SANDBOX_TRANSACTION');
+
+  // Chaves de deduplicação totalmente isoladas entre tags existentes e evento europcar_reservation_confirmed
+  const gtmDedupe = makeOutboxDedupeKey(
+    BROWSER_GTM_RESERVATION_DESTINATION,
+    EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+    'reserva_1209991123'
+  );
+  const purchaseDedupe = makeOutboxDedupeKey(
+    'BROWSER_VERIFIED',
+    'Purchase',
+    'purchase:ORD1209991123'
+  );
+  assert.equal(gtmDedupe, 'BROWSER_GTM_RESERVATION:europcar_reservation_confirmed:reserva_1209991123');
+  assert.notEqual(gtmDedupe, purchaseDedupe);
 });

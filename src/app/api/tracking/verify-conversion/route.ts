@@ -10,6 +10,11 @@ import {
   verifyConversionToken,
 } from '@/lib/tracking/eventId';
 import { evaluatePurchaseEligibility } from '@/lib/tracking/validation';
+import {
+  BROWSER_GTM_RESERVATION_DESTINATION,
+  EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+  evaluateEuropcarReservationConfirmed,
+} from '@/lib/tracking/reservationConfirmedEvent';
 
 export const dynamic = 'force-dynamic';
 
@@ -105,6 +110,52 @@ export async function GET(request: NextRequest) {
     );
     const stationCountry = String(booking.stationCountry || '').toUpperCase() || undefined;
 
+    const allowSandboxForReservationEvent =
+      process.env.NODE_ENV !== 'production' ||
+      process.env.TRACKING_ALLOW_HOMOLOG_EVENTS === 'true';
+
+    const onlineCurrency = parsedData?.paymentCurrency
+      ? String(parsedData.paymentCurrency).trim().toUpperCase()
+      : metrics.paymentMethod === 'CREDIT' || metrics.paymentMethod === 'PIX'
+      ? 'BRL'
+      : null;
+
+    const amountMinor =
+      typeof reserva.amountInCents === 'number' &&
+      Number.isSafeInteger(reserva.amountInCents) &&
+      reserva.amountInCents > 0
+        ? reserva.amountInCents
+        : null;
+
+    const rcEval = evaluateEuropcarReservationConfirmed({
+      reservationId: reserva.resNumber,
+      paymentMethod: metrics.paymentMethod,
+      reservationStatus: reserva.status,
+      operationalStatus: reserva.operationalStatus,
+      cieloPaymentStatus:
+        typeof parsedData?.cieloPaymentStatus === 'number'
+          ? parsedData.cieloPaymentStatus
+          : undefined,
+      amountMinor,
+      currency: onlineCurrency,
+      isSandbox,
+      allowSandbox: allowSandboxForReservationEvent,
+    });
+
+    let rcAlreadySent = false;
+    if (rcEval.eligible && rcEval.eventId) {
+      const rcDedupeKey = makeOutboxDedupeKey(
+        BROWSER_GTM_RESERVATION_DESTINATION,
+        EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+        rcEval.eventId
+      );
+      const rcExisting = await prisma.trackingEventOutbox.findUnique({
+        where: { dedupeKey: rcDedupeKey },
+        select: { status: true },
+      });
+      rcAlreadySent = Boolean(rcExisting && rcExisting.status === 'SENT');
+    }
+
     return NextResponse.json({
       verified: true,
       resNumber,
@@ -145,6 +196,14 @@ export async function GET(request: NextRequest) {
           quantity: 1,
         },
       ],
+      reservationConfirmed: {
+        eligible: rcEval.eligible,
+        reason: rcEval.reason,
+        alreadySent: rcAlreadySent,
+        consentAllowed: consentCheck.allowed,
+        eventId: rcEval.eventId,
+        payload: rcEval.eligible ? rcEval.payload : null,
+      },
     });
   } catch (err: any) {
     console.error('[verify-conversion GET Error]', err?.message);
@@ -172,7 +231,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: false, reason: tokenCheck.reason }, { status: 403 });
     }
 
-    const dedupeKey = makeOutboxDedupeKey('BROWSER_VERIFIED', eventName, eventId);
+    const targetDestination =
+      body.destination === BROWSER_GTM_RESERVATION_DESTINATION &&
+      eventName === EUROPCAR_RESERVATION_CONFIRMED_EVENT
+        ? BROWSER_GTM_RESERVATION_DESTINATION
+        : 'BROWSER_VERIFIED';
+
+    const dedupeKey = makeOutboxDedupeKey(targetDestination, eventName, eventId);
     const existing = await prisma.trackingEventOutbox.findUnique({ where: { dedupeKey } });
     if (existing) {
       return NextResponse.json({ ok: true, deduplicated: true });
@@ -183,12 +248,12 @@ export async function POST(request: NextRequest) {
         data: {
           eventId,
           eventName,
-          destination: 'BROWSER_VERIFIED',
+          destination: targetDestination,
           status: 'SENT',
           dedupeKey,
           transactionId: tokenCheck.merchantOrderId || resNumber,
           resNumber,
-          isSandbox: false,
+          isSandbox: Boolean(body.isSandbox),
           attempts: 1,
           sentAt: new Date(),
         },

@@ -5,7 +5,13 @@ import { useEffect, useState, Suspense } from "react";
 import Link from "next/link";
 import PaymentSplitBlocks from "@/components/checkout/PaymentSplitBlocks";
 import type { PaymentSplit } from "@/lib/europcar/paymentSplit";
-import { pushSafeDataLayerEvent, trackMetaSinglePixel } from "@/lib/tracking/browser";
+import { pushSafeDataLayerEvent, readBrowserConsent, trackMetaSinglePixel } from "@/lib/tracking/browser";
+import {
+  BROWSER_GTM_RESERVATION_DESTINATION,
+  EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+} from "@/lib/tracking/reservationConfirmedEvent";
+
+const claimedReservationConfirmedIds = new Set<string>();
 
 function ObrigadoContent() {
   const searchParams = useSearchParams();
@@ -86,59 +92,133 @@ function ObrigadoContent() {
         }
 
         const verifiedData = await res.json();
-        if (
-          !verifiedData?.verified ||
-          verifiedData.isSandbox ||
-          verifiedData.alreadySentBrowser ||
-          !verifiedData.consentAllowed ||
-          !verifiedData.dataLayerEvent ||
-          (!verifiedData.eligibleForPurchase && !verifiedData.eligibleForReservationConfirmed)
-        ) {
+        if (!verifiedData?.verified) {
           setConversionFired(true);
           return;
         }
 
-        // Envio único centralizado via dataLayer (GTM consome e evita disparo duplo gtag+dataLayer)
-        const pushed = pushSafeDataLayerEvent({
-          event: verifiedData.dataLayerEvent,
-          event_id: verifiedData.eventId,
-          transaction_id: verifiedData.transactionId,
-          payment_method: verifiedData.paymentMethod,
-          ecommerce: {
-            transaction_id: verifiedData.transactionId,
-            value: verifiedData.value,
-            currency: verifiedData.currency || "BRL",
-            items: verifiedData.items || [{ item_name: "Reserva Europcar", quantity: 1 }],
-          },
-        });
+        // 1. Tags existentes (Google Ads, GA4 e Meta) — preservadas sem alteração de comportamento
+        let existingDone =
+          verifiedData.isSandbox ||
+          verifiedData.alreadySentBrowser ||
+          (!verifiedData.eligibleForPurchase && !verifiedData.eligibleForReservationConfirmed);
 
-        // Pixel Meta Browser (opcional e estritamente direcionado ao Pixel oficial 2293361004832895)
-        if (verifiedData.marketingAllowed) {
-          trackMetaSinglePixel(
-            verifiedData.eventName,
-            {
+        if (
+          !verifiedData.isSandbox &&
+          !verifiedData.alreadySentBrowser &&
+          verifiedData.consentAllowed &&
+          verifiedData.dataLayerEvent &&
+          (verifiedData.eligibleForPurchase || verifiedData.eligibleForReservationConfirmed)
+        ) {
+          // Envio único centralizado via dataLayer (GTM consome e evita disparo duplo gtag+dataLayer)
+          const pushed = pushSafeDataLayerEvent({
+            event: verifiedData.dataLayerEvent,
+            event_id: verifiedData.eventId,
+            transaction_id: verifiedData.transactionId,
+            payment_method: verifiedData.paymentMethod,
+            ecommerce: {
+              transaction_id: verifiedData.transactionId,
               value: verifiedData.value,
               currency: verifiedData.currency || "BRL",
-              content_ids: (verifiedData.items || []).map((i: any) => i.item_id),
-              content_type: "product",
-              order_id: verifiedData.transactionId,
+              items: verifiedData.items || [{ item_name: "Reserva Europcar", quantity: 1 }],
             },
-            verifiedData.eventId,
-            verifiedData.eventName !== "Purchase"
-          );
+          });
+
+          // Pixel Meta Browser (opcional e estritamente direcionado ao Pixel oficial 2293361004832895)
+          if (verifiedData.marketingAllowed) {
+            trackMetaSinglePixel(
+              verifiedData.eventName,
+              {
+                value: verifiedData.value,
+                currency: verifiedData.currency || "BRL",
+                content_ids: (verifiedData.items || []).map((i: any) => i.item_id),
+                content_type: "product",
+                order_id: verifiedData.transactionId,
+              },
+              verifiedData.eventId,
+              verifiedData.eventName !== "Purchase"
+            );
+          }
+
+          if (pushed) {
+            await fetch("/api/tracking/verify-conversion", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                res: resNumber,
+                tk,
+                eventId: verifiedData.eventId,
+                eventName: verifiedData.eventName,
+              }),
+            }).catch(() => {});
+            existingDone = true;
+          }
         }
 
-        if (pushed) {
-          await fetch("/api/tracking/verify-conversion", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              res: resNumber,
-              tk,
-              eventId: verifiedData.eventId,
-              eventName: verifiedData.eventName,
-            }),
-          }).catch(() => {});
+        // 2. Evento dedicado GTM: europcar_reservation_confirmed (sem PII, dedupe atômico + consentimento)
+        const rc = verifiedData.reservationConfirmed;
+        let rcDone = !rc?.eligible || Boolean(rc?.alreadySent);
+        if (
+          rc?.eligible &&
+          !rc.alreadySent &&
+          rc.consentAllowed &&
+          rc.eventId &&
+          rc.payload?.event === EUROPCAR_RESERVATION_CONFIRMED_EVENT &&
+          rc.payload?.reservation_id
+        ) {
+          const resId = String(rc.payload.reservation_id);
+          const browserConsent = readBrowserConsent();
+          const hasBrowserConsent =
+            browserConsent.decided && (browserConsent.analytics || browserConsent.marketing);
+          let alreadySentLocal = false;
+          try {
+            alreadySentLocal = localStorage.getItem(`europcar_res_confirmed_${resId}`) === "1";
+          } catch {
+            alreadySentLocal = false;
+          }
+
+          if (alreadySentLocal) {
+            rcDone = true;
+          } else if (hasBrowserConsent && !claimedReservationConfirmedIds.has(resId)) {
+            claimedReservationConfirmedIds.add(resId);
+            try {
+              const claimRes = await fetch("/api/tracking/verify-conversion", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  res: resNumber,
+                  tk,
+                  eventId: rc.eventId,
+                  eventName: EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+                  destination: BROWSER_GTM_RESERVATION_DESTINATION,
+                  isSandbox: Boolean(verifiedData.isSandbox),
+                }),
+              });
+              const claimJson = claimRes.ok ? await claimRes.json().catch(() => null) : null;
+              if (claimJson?.ok === true && claimJson?.deduplicated === false) {
+                try {
+                  localStorage.setItem(`europcar_res_confirmed_${resId}`, "1");
+                } catch { /* ignore */ }
+                pushSafeDataLayerEvent(rc.payload);
+                rcDone = true;
+              } else if (claimJson?.deduplicated === true) {
+                try {
+                  localStorage.setItem(`europcar_res_confirmed_${resId}`, "1");
+                } catch { /* ignore */ }
+                rcDone = true;
+              } else {
+                claimedReservationConfirmedIds.delete(resId);
+              }
+            } catch {
+              claimedReservationConfirmedIds.delete(resId);
+            }
+          }
+        }
+
+        if (existingDone && rcDone) {
+          try {
+            sessionStorage.removeItem(`europcar_conversion_tk_${resNumber}`);
+          } catch { /* ignore */ }
         }
       } catch (e) {
         console.error("[obrigado] Erro isolado na verificação de conversão:", e);
