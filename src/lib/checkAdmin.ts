@@ -28,6 +28,9 @@ export function isProtectedAdminEmail(email: string | null | undefined): boolean
 
 export { isAdminRole };
 
+const ADMIN_DB_CACHE_TTL_MS = 30_000;
+const adminEligibilityCache = new Map<string, { allowed: boolean; expiresAt: number }>();
+
 export async function checkAdmin(): Promise<boolean> {
   try {
     const session = await getServerSession(authOptions);
@@ -35,19 +38,35 @@ export async function checkAdmin(): Promise<boolean> {
     const rawEmail = session?.user?.email?.trim();
     if (!rawEmail) return false;
 
-    const dbUser = await prisma.user.findFirst({
-      where: { email: { equals: rawEmail.toLowerCase(), mode: 'insensitive' } },
-    });
-
-    if (!dbUser || dbUser.status === 'BLOCKED') return false;
-
-    if (isAdminRole(dbUser.role)) return true;
-
-    if (rawEmail.toLowerCase() === OWNER_EMAIL && dbUser.createdAt < OWNER_FALLBACK_CUTOFF) {
-      return true;
+    const emailKey = rawEmail.toLowerCase();
+    const cached = adminEligibilityCache.get(emailKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.allowed;
     }
 
-    return false;
+    const dbUser = await prisma.user.findFirst({
+      where: { email: { equals: emailKey, mode: 'insensitive' } },
+      select: { role: true, status: true, createdAt: true },
+    });
+
+    let allowed = false;
+    if (dbUser && dbUser.status !== 'BLOCKED') {
+      if (isAdminRole(dbUser.role)) {
+        allowed = true;
+      } else if (emailKey === OWNER_EMAIL && dbUser.createdAt < OWNER_FALLBACK_CUTOFF) {
+        allowed = true;
+      }
+    }
+
+    if (adminEligibilityCache.size >= 100) {
+      adminEligibilityCache.clear();
+    }
+    adminEligibilityCache.set(emailKey, {
+      allowed,
+      expiresAt: Date.now() + ADMIN_DB_CACHE_TTL_MS,
+    });
+
+    return allowed;
   } catch {
     return false;
   }

@@ -136,23 +136,6 @@ interface ReservationRow {
   xrsBreakdown: XrsBreakdown | null;
 }
 
-interface PayerCurrencySummary {
-  currency: string;
-  count: number;
-  onlineLocal: number;
-  onlineBrl: number;
-  counterLocal: number;
-  counterBrl: number;
-}
-
-interface PayerBaSummary {
-  businessAccount: string;
-  currency: string;
-  count: number;
-  totalLocal: number;
-  totalBrl: number;
-}
-
 interface TotalsSummary {
   count: number;
   withNetCount: number;
@@ -178,8 +161,6 @@ interface TotalsSummary {
   totalCounterXrsBrl: number;
   totalCieloPaidBrl: number;
   totalCouponDiscountBrl: number;
-  payerByCurrency: PayerCurrencySummary[];
-  payerByBa: PayerBaSummary[];
 }
 
 const OP_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
@@ -1100,78 +1081,6 @@ export default function PainelComissoesXrsPage() {
         </div>
       )}
 
-      {/* Somatória Divisão <payerList> (Online BA × Balcão Condutor) */}
-      {totals && (
-        <div className="bg-gray-900/90 border border-gray-800 rounded-xl p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-gray-200">
-              Somatória Divisão &lt;payerList&gt; (Online BA × Balcão Condutor) — {totals.count} reservas filtradas
-            </span>
-            <span className="text-[11px] text-gray-400">
-              Valores convertidos pelo câmbio atual (exportados nas colunas do CSV/Excel)
-            </span>
-          </div>
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {/* Conta Empresarial (BA) */}
-            <div className="bg-gray-950/90 border border-teal-800/60 rounded-lg p-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-teal-200">Conta Empresarial (BA · Online XRS)</span>
-                <span className="text-lg font-bold text-teal-300">{fmtBrl(totals.totalOnlineXrsBrl)}</span>
-              </div>
-              {totals.payerByCurrency.some((c) => c.onlineLocal > 0 || c.onlineBrl > 0) && (
-                <div className="flex flex-wrap gap-1.5">
-                  {totals.payerByCurrency
-                    .filter((c) => c.onlineLocal > 0 || c.onlineBrl > 0)
-                    .map((c) => (
-                      <span
-                        key={`on-${c.currency}`}
-                        className="px-2 py-0.5 rounded bg-teal-950/70 border border-teal-800/60 text-[11px] text-teal-200 font-mono"
-                      >
-                        {fmtMoney(c.onlineLocal, c.currency)} ({fmtBrl(c.onlineBrl)})
-                      </span>
-                    ))}
-                </div>
-              )}
-              {totals.payerByBa.length > 0 && (
-                <div className="flex flex-wrap gap-1.5 pt-1 border-t border-gray-800/80">
-                  {totals.payerByBa.map((ba) => (
-                    <span
-                      key={`ba-${ba.businessAccount}-${ba.currency}`}
-                      className="px-2 py-0.5 rounded bg-gray-900 border border-gray-700 text-[10px] text-gray-300"
-                    >
-                      <strong className="text-teal-300">BA {ba.businessAccount}</strong>:{" "}
-                      {fmtMoney(ba.totalLocal, ba.currency)} | {fmtBrl(ba.totalBrl)} ({ba.count})
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Balcão Condutor */}
-            <div className="bg-gray-950/90 border border-amber-800/60 rounded-lg p-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-amber-200">Balcão Condutor (A pagar na retirada · XRS)</span>
-                <span className="text-lg font-bold text-amber-300">{fmtBrl(totals.totalCounterXrsBrl)}</span>
-              </div>
-              {totals.payerByCurrency.some((c) => c.counterLocal > 0 || c.counterBrl > 0) && (
-                <div className="flex flex-wrap gap-1.5">
-                  {totals.payerByCurrency
-                    .filter((c) => c.counterLocal > 0 || c.counterBrl > 0)
-                    .map((c) => (
-                      <span
-                        key={`ct-${c.currency}`}
-                        className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-800/60 text-[11px] text-amber-200 font-mono"
-                      >
-                        {fmtMoney(c.counterLocal, c.currency)} ({fmtBrl(c.counterBrl)})
-                      </span>
-                    ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
       {error && (
         <div className="bg-red-950/50 border border-red-700 text-red-200 px-4 py-3 rounded-xl text-sm flex items-center justify-between gap-3">
           <span>{error}</span>
@@ -1202,8 +1111,8 @@ export default function PainelComissoesXrsPage() {
                 <th className="py-3 px-3">Valores XRS Separados</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-gray-800/80">
-              {loading ? (
+            <tbody className={`divide-y divide-gray-800/80 transition-opacity ${loading && rows.length > 0 ? "opacity-60 pointer-events-none" : ""}`}>
+              {loading && rows.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-12 text-center text-gray-400">
                     Carregando reservas e auditoria XRS...
@@ -1857,6 +1766,7 @@ export default function PainelComissoesXrsPage() {
               Mostrando <strong className="text-white">{showingFrom}</strong>–
               <strong className="text-white">{showingTo}</strong> de{" "}
               <strong className="text-white">{pagination.totalItems}</strong> reservas filtradas
+              {loading && <span className="ml-2 text-emerald-300">· Atualizando...</span>}
             </div>
             <div className="flex items-center gap-2">
               <button

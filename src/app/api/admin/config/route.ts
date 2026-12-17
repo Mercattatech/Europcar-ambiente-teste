@@ -3,6 +3,7 @@ import { checkAdmin } from '@/lib/checkAdmin';
 import prisma from '@/lib/prisma';
 import { requireStepUp2FA } from '@/lib/security/twoFactor';
 import { isTrustedTermsUrl } from '@/lib/termsUrlPolicy';
+import { invalidateAllComissoesCaches } from '@/lib/commissions/commissionsCache';
 
 export const dynamic = 'force-dynamic';
 
@@ -78,6 +79,7 @@ export async function POST(request: Request) {
          update: { value_ptBR: nextVal },
          create: { key: String(key), value_ptBR: nextVal },
       });
+      invalidateAllComissoesCaches();
       return NextResponse.json({
          success: true,
          value: MASKED_SECRET_KEYS.has(String(key)) ? maskVal(config.value_ptBR) : config.value_ptBR,
