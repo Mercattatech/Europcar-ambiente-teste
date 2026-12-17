@@ -31,6 +31,7 @@ const ATTRIBUTION_PARAM_KEYS = [
   'gbraid',
   'wbraid',
   'fbclid',
+  'oppref',
 ] as const;
 
 export function sanitizeUrlForAttribution(rawUrl?: string | null): string | undefined {
@@ -74,7 +75,8 @@ export function hasCampaignSignal(touch?: Partial<AttributionTouch> | null): boo
       touch.gclid ||
       touch.gbraid ||
       touch.wbraid ||
-      touch.fbclid
+      touch.fbclid ||
+      touch.oppref
   );
 }
 

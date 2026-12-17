@@ -134,6 +134,7 @@ export interface AttributionTouch {
   gbraid?: string;
   wbraid?: string;
   fbclid?: string;
+  oppref?: string;
   landing_page?: string;
   referrer?: string;
   capturedAt: string;
@@ -175,6 +176,7 @@ export interface TrackingCommerceData {
   transactionId?: string;
   resNumber?: string;
   value?: number;
+  amountMinor?: number;
   currency?: string;
   paymentMethod?: string;
   pickupStation?: string;
@@ -191,7 +193,7 @@ export interface TrackingCommerceData {
   searchTerm?: string;
 }
 
-export type OutboxDestination = 'META_CAPI' | 'GA4_MP' | 'BROWSER_VERIFIED';
+export type OutboxDestination = 'META_CAPI' | 'GA4_MP' | 'BROWSER_VERIFIED' | 'OPENAI_ADS_CAPI';
 
 export type OutboxStatus = 'PENDING' | 'PROCESSING' | 'SENT' | 'FAILED' | 'SKIPPED';
 

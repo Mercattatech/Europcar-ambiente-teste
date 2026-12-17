@@ -13,6 +13,7 @@ import {
   isProtectedCheckoutRoute,
   OFFICIAL_GTM_CONTAINER_ID,
   OFFICIAL_META_PIXEL_ID,
+  OFFICIAL_OPENAI_ADS_PIXEL_ID,
   shouldInjectSsrGtm,
 } from '../src/lib/tracking/config.ts';
 import {
@@ -25,6 +26,7 @@ import {
 } from '../src/lib/tracking/consent.ts';
 import {
   buildFbcFromFbclid,
+  extractTouchFromSearchParams,
   mergeAttributionPayload,
   sanitizeUrlForAttribution,
 } from '../src/lib/tracking/attribution.ts';
@@ -51,6 +53,7 @@ import {
 } from '../src/lib/tracking/validation.ts';
 import { buildMetaCapiPayload, sendMetaCapiEvent } from '../src/lib/tracking/metaCapi.ts';
 import { buildGa4MeasurementPayload, sendGa4MeasurementEvent } from '../src/lib/tracking/google.ts';
+import { buildOpenAiAdsOrderCreatedPayload } from '../src/lib/tracking/openaiAds.ts';
 import {
   dispatchCancellationOrRefund,
   dispatchReservationOutcome,
@@ -813,4 +816,215 @@ test('29. Sandbox em homologação vs produção e isolamento de dedupeKey', () 
   );
   assert.equal(gtmDedupe, 'BROWSER_GTM_RESERVATION:europcar_reservation_confirmed:reserva_1209991123');
   assert.notEqual(gtmDedupe, purchaseDedupe);
+});
+
+test('30. buildOpenAiAdsOrderCreatedPayload gera payload oficial order_created sem PII para Online e Balcão', () => {
+  const onlinePayload = buildOpenAiAdsOrderCreatedPayload({
+    eventId: 'reserva_1209740991',
+    timestampMs: 1718000000000,
+    oppref: 'oppref_click_abc',
+    amountMinor: 74672,
+    currency: 'brl',
+    itemId: 'EDMR',
+    validateOnly: false,
+  });
+
+  assert.equal(onlinePayload.validate_only, false);
+  assert.equal(onlinePayload.events.length, 1);
+  assert.deepEqual(onlinePayload.events[0], {
+    id: 'reserva_1209740991',
+    type: 'order_created',
+    timestamp_ms: 1718000000000,
+    source_url: 'https://www.europcar.com.br/obrigado',
+    action_source: 'web',
+    oppref: 'oppref_click_abc',
+    data: {
+      type: 'contents',
+      amount: 74672,
+      currency: 'BRL',
+      contents: [
+        {
+          id: 'EDMR',
+          quantity: 1,
+          item_price: 74672,
+        },
+      ],
+    },
+  });
+  assert.equal('user' in onlinePayload.events[0], false);
+
+  const counterPayload = buildOpenAiAdsOrderCreatedPayload({
+    eventId: 'reserva_1209740992',
+    timestampMs: 1718000000001,
+    amountMinor: null,
+    currency: null,
+  });
+  assert.deepEqual(counterPayload.events[0].data, { type: 'contents' });
+});
+
+test('31. dispatchReservationOutcome envia OPENAI_ADS_CAPI no sucesso online (e deduplica), balcão sem valor, e bloqueia pendente/sem consentimento', async () => {
+  const store = createMemoryOutboxStore();
+  const { calls, fetchImpl } = makeMockFetch(200, { events_received: 1 });
+  const config = makeActiveTestConfig({
+    metaCapiEnabled: false,
+    googleTrackingEnabled: false,
+    openaiAdsEnabled: true,
+    openaiAdsPixelId: OFFICIAL_OPENAI_ADS_PIXEL_ID,
+    openaiAdsApiKey: 'test-openai-ads-key',
+    openaiAdsValidateOnly: false,
+  });
+
+  // 1) Cartão capturado -> envia POST para bzr.openai.com/v1/events?pid=HvjVQZJcYtxDj9pUCpSrLm
+  const onlineRes = await dispatchReservationOutcome(
+    {
+      resNumber: '1209993001',
+      merchantOrderId: 'ORD3001',
+      paymentMethod: 'CREDIT',
+      cieloPaymentStatus: 2,
+      reservationStatus: 'CONFIRMED_PREPAID',
+      operationalStatus: 'S',
+      amountInCents: 74672,
+      isSandbox: false,
+      bookingData: { car: { carCategoryCode: 'ECMN' } },
+      customerData: { email: 'cliente@exemplo.com', nome: 'Maria', telefone: '11999990000' },
+      consent: ACCEPTED_CONSENT,
+      attribution: { lastTouch: { oppref: 'oppref_xyz_1', capturedAt: '2026-12-17T10:00:00Z' } },
+    },
+    { store, config, fetchImpl }
+  );
+
+  const oaCall = calls.find((c) => c.url.includes('bzr.openai.com'));
+  assert.ok(oaCall);
+  assert.equal(oaCall.url, `https://bzr.openai.com/v1/events?pid=${OFFICIAL_OPENAI_ADS_PIXEL_ID}`);
+  assert.equal(oaCall.init.headers.Authorization, 'Bearer test-openai-ads-key');
+  assert.equal(oaCall.body.validate_only, false);
+  assert.equal(oaCall.body.events[0].id, 'reserva_1209993001');
+  assert.equal(oaCall.body.events[0].type, 'order_created');
+  assert.equal(oaCall.body.events[0].oppref, 'oppref_xyz_1');
+  assert.equal(oaCall.body.events[0].data.amount, 74672);
+  assert.equal(oaCall.body.events[0].data.currency, 'BRL');
+  assert.equal(JSON.stringify(oaCall.body).includes('cliente@exemplo.com'), false);
+  assert.equal(
+    onlineRes.dispatched.some((d) => d.destination === 'OPENAI_ADS_CAPI' && d.status === 'SENT'),
+    true
+  );
+
+  // Deduplicação na segunda tentativa
+  const dupRes = await dispatchReservationOutcome(
+    {
+      resNumber: '1209993001',
+      merchantOrderId: 'ORD3001',
+      paymentMethod: 'CREDIT',
+      cieloPaymentStatus: 2,
+      reservationStatus: 'CONFIRMED_PREPAID',
+      operationalStatus: 'S',
+      amountInCents: 74672,
+      isSandbox: false,
+      consent: ACCEPTED_CONSENT,
+    },
+    { store, config, fetchImpl }
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(
+    dupRes.dispatched.some((d) => d.destination === 'OPENAI_ADS_CAPI' && d.status === 'DUPLICATE'),
+    true
+  );
+
+  // 2) Balcão confirmado -> envia order_created sem amount/currency
+  await dispatchReservationOutcome(
+    {
+      resNumber: '1209993002',
+      merchantOrderId: 'ORD3002',
+      paymentMethod: 'BALCAO',
+      reservationStatus: 'CONFIRMED_NON_PREPAID',
+      operationalStatus: 'S',
+      amountInCents: 89000,
+      isSandbox: false,
+      consent: ACCEPTED_CONSENT,
+    },
+    { store, config, fetchImpl }
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].body.events[0].id, 'reserva_1209993002');
+  assert.deepEqual(calls[1].body.events[0].data, { type: 'contents' });
+
+  // 3) Pendente (PENDING_PIX) e consentimento negado -> NÃO envia fetch
+  await dispatchReservationOutcome(
+    {
+      resNumber: '1209993003',
+      merchantOrderId: 'ORD3003',
+      paymentMethod: 'PIX',
+      reservationStatus: 'PENDING_PIX',
+      amountInCents: 50000,
+      isSandbox: false,
+      consent: ACCEPTED_CONSENT,
+    },
+    { store, config, fetchImpl }
+  );
+  const deniedOut = await dispatchReservationOutcome(
+    {
+      resNumber: '1209993004',
+      merchantOrderId: 'ORD3004',
+      paymentMethod: 'CREDIT',
+      cieloPaymentStatus: 2,
+      reservationStatus: 'CONFIRMED_PREPAID',
+      amountInCents: 50000,
+      isSandbox: false,
+      consent: REJECTED_CONSENT,
+    },
+    { store, config, fetchImpl }
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(
+    deniedOut.dispatched.some((d) => d.destination === 'OPENAI_ADS_CAPI' && d.status === 'SKIPPED'),
+    true
+  );
+});
+
+test('32. Retry de OPENAI_ADS_CAPI via processPendingOutbox após erro 500', async () => {
+  const store = createMemoryOutboxStore();
+  const { fetchImpl: failFetch } = makeMockFetch(500, { error: 'Temporary failure' });
+  const { calls: okCalls, fetchImpl: okFetch } = makeMockFetch(200, { ok: true });
+  const config = makeActiveTestConfig({
+    metaCapiEnabled: false,
+    googleTrackingEnabled: false,
+    openaiAdsEnabled: true,
+    openaiAdsPixelId: OFFICIAL_OPENAI_ADS_PIXEL_ID,
+    openaiAdsApiKey: 'test-openai-ads-key',
+    openaiAdsValidateOnly: false,
+  });
+
+  const out = await dispatchReservationOutcome(
+    {
+      resNumber: '1209993005',
+      merchantOrderId: 'ORD3005',
+      paymentMethod: 'PIX',
+      cieloPaymentStatus: 2,
+      reservationStatus: 'CONFIRMED_PREPAID',
+      operationalStatus: 'S',
+      amountInCents: 61500,
+      isSandbox: false,
+      consent: ACCEPTED_CONSENT,
+    },
+    { store, config, fetchImpl: failFetch }
+  );
+  assert.equal(out.dispatched.some((d) => d.destination === 'OPENAI_ADS_CAPI' && d.status === 'FAILED'), true);
+  const failedRow = store.rows.find((r) => r.destination === 'OPENAI_ADS_CAPI');
+  assert.ok(failedRow?.nextRetryAt);
+  failedRow.nextRetryAt = new Date(Date.now() - 1000);
+
+  const retried = await processPendingOutbox(10, { store, config, fetchImpl: okFetch });
+  assert.equal(retried.sent, 1);
+  assert.equal(okCalls.length, 1);
+  assert.equal(okCalls[0].body.events[0].id, 'reserva_1209993005');
+  assert.equal(okCalls[0].body.events[0].data.amount, 61500);
+});
+
+test('33. Attribution captura oppref da URL para atribuição do ChatGPT Ads', () => {
+  const touch = extractTouchFromSearchParams(
+    new URLSearchParams('utm_source=chatgpt&oppref=openai_click_9988'),
+    { landingPage: 'https://www.europcar.com.br/?utm_source=chatgpt&oppref=openai_click_9988' }
+  );
+  assert.equal(touch.oppref, 'openai_click_9988');
+  assert.equal(touch.utm_source, 'chatgpt');
 });

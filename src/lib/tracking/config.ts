@@ -2,6 +2,8 @@ export const OFFICIAL_GTM_CONTAINER_ID = 'GTM-WBGKGQJ6';
 export const GTM_CONTAINER_ID_RE = /^GTM-[A-Z0-9]{5,12}$/;
 export const OFFICIAL_META_PIXEL_ID = '2293361004832895';
 export const SECONDARY_META_PIXEL_ID = '780092648130905';
+export const OFFICIAL_OPENAI_ADS_PIXEL_ID = 'HvjVQZJcYtxDj9pUCpSrLm';
+export const OPENAI_ADS_EVENTS_ENDPOINT = 'https://bzr.openai.com/v1/events';
 export const DEFAULT_META_GRAPH_API_VERSION = 'v22.0';
 export const PROTECTED_CHECKOUT_PREFIXES = ['/checkout', '/pagar', '/pix-retry', '/painel'] as const;
 
@@ -16,6 +18,10 @@ export interface TrackingRuntimeConfig {
   googleTrackingEnabled: boolean;
   ga4MeasurementId: string;
   ga4ApiSecret: string;
+  openaiAdsEnabled?: boolean;
+  openaiAdsPixelId?: string;
+  openaiAdsApiKey?: string;
+  openaiAdsValidateOnly?: boolean;
   countCounterAsPurchase: boolean;
   forceSandbox: boolean;
   httpTimeoutMs: number;
@@ -30,6 +36,10 @@ function envBool(key: string, defaultValue: boolean): boolean {
 export function getTrackingConfig(): TrackingRuntimeConfig {
   const metaVersion = (process.env.META_GRAPH_API_VERSION || DEFAULT_META_GRAPH_API_VERSION).trim();
   const safeMetaVersion = /^v\d+\.\d+$/.test(metaVersion) ? metaVersion : DEFAULT_META_GRAPH_API_VERSION;
+  const openaiAdsApiKey = (process.env.OPENAI_ADS_API_KEY || '').trim();
+  const openaiAdsPixelId = (process.env.OPENAI_ADS_PIXEL_ID || OFFICIAL_OPENAI_ADS_PIXEL_ID).trim();
+  const openaiAdsEnabled = envBool('OPENAI_ADS_ENABLED', openaiAdsApiKey.length > 0);
+  const openaiAdsValidateOnly = envBool('OPENAI_ADS_VALIDATE_ONLY', false);
 
   return {
     trackingEnabled: envBool('TRACKING_ENABLED', false),
@@ -42,6 +52,10 @@ export function getTrackingConfig(): TrackingRuntimeConfig {
     googleTrackingEnabled: envBool('GOOGLE_TRACKING_ENABLED', false),
     ga4MeasurementId: (process.env.GA4_MEASUREMENT_ID || process.env.NEXT_PUBLIC_GA4_MEASUREMENT_ID || '').trim(),
     ga4ApiSecret: (process.env.GA4_API_SECRET || '').trim(),
+    openaiAdsEnabled,
+    openaiAdsPixelId,
+    openaiAdsApiKey,
+    openaiAdsValidateOnly,
     countCounterAsPurchase: envBool('TRACKING_COUNT_COUNTER_AS_PURCHASE', false),
     forceSandbox: envBool('TRACKING_FORCE_SANDBOX', false),
     httpTimeoutMs: 5000,
@@ -61,6 +75,10 @@ export function getSanitizedTrackingConfigStatus() {
     googleTrackingEnabled: cfg.googleTrackingEnabled,
     ga4MeasurementId: cfg.ga4MeasurementId || null,
     ga4ApiSecretConfigured: cfg.ga4ApiSecret.length > 0,
+    openaiAdsEnabled: Boolean(cfg.openaiAdsEnabled),
+    openaiAdsPixelId: cfg.openaiAdsPixelId || OFFICIAL_OPENAI_ADS_PIXEL_ID,
+    openaiAdsApiKeyConfigured: Boolean(cfg.openaiAdsApiKey && cfg.openaiAdsApiKey.length > 0),
+    openaiAdsValidateOnly: Boolean(cfg.openaiAdsValidateOnly),
     countCounterAsPurchase: cfg.countCounterAsPurchase,
     forceSandbox: cfg.forceSandbox,
   };

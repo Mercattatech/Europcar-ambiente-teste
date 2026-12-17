@@ -122,7 +122,7 @@ export function canDispatchForDestination(
   if (!consent || !consent.decided) {
     return { allowed: false, reason: 'CONSENT_NOT_DECIDED' };
   }
-  if (destination === 'META_CAPI') {
+  if (destination === 'META_CAPI' || destination === 'OPENAI_ADS_CAPI') {
     if (!consent.marketing) return { allowed: false, reason: 'MARKETING_CONSENT_DENIED' };
     return { allowed: true };
   }

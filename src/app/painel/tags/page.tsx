@@ -7,6 +7,17 @@ export default function PainelTags() {
    const [gtmId, setGtmId] = useState("");
    const [customHead, setCustomHead] = useState("");
    const [customBody, setCustomBody] = useState("");
+   const [openAiPixelId, setOpenAiPixelId] = useState("HvjVQZJcYtxDj9pUCpSrLm");
+   const [openAiApiKey, setOpenAiApiKey] = useState("");
+   const [openAiValidateOnly, setOpenAiValidateOnly] = useState(false);
+   const [openAiEnvConfigured, setOpenAiEnvConfigured] = useState(false);
+   const [testingOpenAi, setTestingOpenAi] = useState(false);
+   const [openAiTestResult, setOpenAiTestResult] = useState<{
+      ok: boolean;
+      httpStatus?: number | null;
+      responseBody?: string | null;
+      error?: string | null;
+   } | null>(null);
    const [loading, setLoading] = useState(true);
    const [saving, setSaving] = useState(false);
    const [toast, setToast] = useState<{ message: string; type: "success" | "error" } | null>(null);
@@ -25,6 +36,10 @@ export default function PainelTags() {
             setGtmId(data.google_tag_manager_id || "");
             setCustomHead(data.custom_head_scripts || "");
             setCustomBody(data.custom_body_scripts || "");
+            setOpenAiPixelId(data.openai_ads_pixel_id || "HvjVQZJcYtxDj9pUCpSrLm");
+            setOpenAiApiKey(data.openai_ads_api_key || "");
+            setOpenAiValidateOnly(data.openai_ads_validate_only === "true");
+            setOpenAiEnvConfigured(Boolean(data.openai_ads_env_configured));
             setLoading(false);
          })
          .catch(() => setLoading(false));
@@ -49,18 +64,48 @@ export default function PainelTags() {
                google_tag_manager_id: gtmId,
                custom_head_scripts: customHead,
                custom_body_scripts: customBody,
+               openai_ads_pixel_id: openAiPixelId,
+               openai_ads_api_key: openAiApiKey,
+               openai_ads_validate_only: openAiValidateOnly ? "true" : "false",
             }),
          });
 
          if (res.ok) {
             showToast("Tags salvas com sucesso! As mudanças serão aplicadas no próximo carregamento.");
          } else {
-            showToast("Erro ao salvar", "error");
+            const errData = await res.json().catch(() => null);
+            showToast(errData?.error || "Erro ao salvar", "error");
          }
       } catch {
          showToast("Erro de conexão", "error");
       } finally {
          setSaving(false);
+      }
+   };
+
+   const handleTestOpenAiAds = async () => {
+      setTestingOpenAi(true);
+      setOpenAiTestResult(null);
+      try {
+         const res = await fetch("/api/admin/tags/test-openai-ads", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+               pixelId: openAiPixelId,
+               apiKey: openAiApiKey,
+            }),
+         });
+         const data = await res.json().catch(() => null);
+         setOpenAiTestResult({
+            ok: Boolean(res.ok && data?.ok),
+            httpStatus: data?.httpStatus ?? res.status,
+            responseBody: data?.responseBody || null,
+            error: data?.error || null,
+         });
+      } catch {
+         setOpenAiTestResult({ ok: false, error: "Erro de conexão ao testar OpenAI Ads" });
+      } finally {
+         setTestingOpenAi(false);
       }
    };
 
@@ -182,6 +227,99 @@ export default function PainelTags() {
                </div>
             </div>
 
+            {/* ChatGPT Ads / OpenAI Conversions API (Server-Side) */}
+            <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 space-y-4">
+               <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                     <div className="w-10 h-10 bg-emerald-500/15 rounded-lg flex items-center justify-center text-emerald-400 font-black text-sm">
+                        AI
+                     </div>
+                     <div>
+                        <h2 className="text-white font-bold">ChatGPT Ads / OpenAI Conversions API (Server-Side)</h2>
+                        <p className="text-gray-500 text-xs">
+                           Envia <code className="text-emerald-400">order_created</code> para <code className="text-gray-400">bzr.openai.com/v1/events</code> com <code className="text-gray-400">id = reserva_&lt;resNumber&gt;</code> (zero PII)
+                        </p>
+                     </div>
+                  </div>
+                  {openAiEnvConfigured && (
+                     <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">
+                        OPENAI_ADS_API_KEY ativa no servidor
+                     </span>
+                  )}
+               </div>
+
+               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                     <label className="block text-xs font-bold text-gray-400 uppercase mb-2">
+                        Pixel ID (pid)
+                     </label>
+                     <input
+                        type="text"
+                        value={openAiPixelId}
+                        onChange={(e) => setOpenAiPixelId(e.target.value)}
+                        className="w-full bg-gray-800 border border-gray-700 rounded-lg px-4 py-3 text-sm text-white font-mono outline-none focus:border-green-600 transition-colors"
+                        placeholder="HvjVQZJcYtxDj9pUCpSrLm"
+                     />
+                  </div>
+                  <div>
+                     <label className="block text-xs font-bold text-gray-400 uppercase mb-2">
+                        API Key (Bearer Token)
+                     </label>
+                     <input
+                        type="password"
+                        value={openAiApiKey}
+                        onChange={(e) => setOpenAiApiKey(e.target.value)}
+                        autoComplete="new-password"
+                        className="w-full bg-gray-800 border border-gray-700 rounded-lg px-4 py-3 text-sm text-white font-mono outline-none focus:border-green-600 transition-colors"
+                        placeholder={openAiEnvConfigured ? "Configurada via env no servidor (opcional sobrescrever)" : "Cole a API Key da OpenAI Ads"}
+                     />
+                  </div>
+               </div>
+
+               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+                     <input
+                        type="checkbox"
+                        checked={openAiValidateOnly}
+                        onChange={(e) => setOpenAiValidateOnly(e.target.checked)}
+                        className="rounded border-gray-600 bg-gray-800 text-emerald-500"
+                     />
+                     Modo validação (<code className="text-amber-300">validate_only: true</code>) — valida sem contabilizar conversão real
+                  </label>
+
+                  <button
+                     type="button"
+                     onClick={handleTestOpenAiAds}
+                     disabled={testingOpenAi}
+                     className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white text-xs font-bold transition-colors cursor-pointer"
+                  >
+                     {testingOpenAi ? "Testando..." : "Testar conexão (validate_only)"}
+                  </button>
+               </div>
+
+               {openAiTestResult && (
+                  <div
+                     className={`rounded-lg p-3 text-xs border ${
+                        openAiTestResult.ok
+                           ? "bg-emerald-950/50 border-emerald-700/60 text-emerald-200"
+                           : "bg-red-950/50 border-red-700/60 text-red-200"
+                     }`}
+                  >
+                     <div className="font-bold">
+                        {openAiTestResult.ok
+                           ? `✓ Conexão validada com sucesso (HTTP ${openAiTestResult.httpStatus})`
+                           : `✕ Falha no teste (HTTP ${openAiTestResult.httpStatus ?? "—"})`}
+                     </div>
+                     {openAiTestResult.error && <div className="mt-1 font-mono break-all">{openAiTestResult.error}</div>}
+                     {openAiTestResult.responseBody && (
+                        <div className="mt-1 font-mono text-[11px] text-gray-300 break-all">
+                           Resposta: {openAiTestResult.responseBody}
+                        </div>
+                     )}
+                  </div>
+               )}
+            </div>
+
             {/* Scripts Customizados */}
             <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
                <div className="flex items-center gap-3 mb-4">
@@ -288,6 +426,16 @@ export default function PainelTags() {
                      </span>
                   ) : (
                      <span className="text-gray-600">Não configurado</span>
+                  )}
+               </div>
+               <div className="flex items-center justify-between text-xs">
+                  <span className="text-gray-400">ChatGPT Ads / OpenAI CAPI</span>
+                  {(openAiEnvConfigured || openAiApiKey) ? (
+                     <span className="text-green-400 font-mono bg-green-500/10 px-2 py-1 rounded">
+                        ✓ {openAiPixelId || "HvjVQZJcYtxDj9pUCpSrLm"}{openAiValidateOnly ? " (validate_only)" : ""}
+                     </span>
+                  ) : (
+                     <span className="text-amber-400">Falta API Key</span>
                   )}
                </div>
                <div className="flex items-center justify-between text-xs">

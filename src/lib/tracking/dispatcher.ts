@@ -10,6 +10,12 @@ import {
 } from './eventId';
 import { sendGa4MeasurementEvent } from './google';
 import { sendMetaCapiEvent } from './metaCapi';
+import {
+  buildOpenAiAdsOrderCreatedPayload,
+  loadRuntimeOpenAiAdsConfig,
+  sendOpenAiAdsOrderCreatedEvent,
+} from './openaiAds';
+import { evaluateEuropcarReservationConfirmed } from './reservationConfirmedEvent';
 import type {
   AttributionPayload,
   ConsentState,
@@ -312,10 +318,23 @@ export async function processPendingOutbox(
         commerce: stored.commerce,
       };
 
-      const sendResult =
-        item.destination === 'META_CAPI'
-          ? await sendMetaCapiEvent(input, { config, fetchImpl: deps?.fetchImpl })
-          : await sendGa4MeasurementEvent(input, { config, fetchImpl: deps?.fetchImpl });
+      let sendResult: { ok: boolean; httpStatus?: number; error?: string; dryRun?: boolean };
+      if (item.destination === 'OPENAI_ADS_CAPI') {
+        const openAiCfg = await loadRuntimeOpenAiAdsConfig(config, Boolean(deps?.config));
+        if (!openAiCfg.enabled || !openAiCfg.apiKey || !stored.openaiPayload) {
+          sendResult = { ok: false, httpStatus: 400, error: 'OPENAI_ADS_CONFIG_OR_PAYLOAD_MISSING' };
+        } else {
+          sendResult = await sendOpenAiAdsOrderCreatedEvent(stored.openaiPayload, {
+            config: openAiCfg,
+            fetchImpl: deps?.fetchImpl,
+          });
+        }
+      } else {
+        sendResult =
+          item.destination === 'META_CAPI'
+            ? await sendMetaCapiEvent(input, { config, fetchImpl: deps?.fetchImpl })
+            : await sendGa4MeasurementEvent(input, { config, fetchImpl: deps?.fetchImpl });
+      }
 
       const nextAttempts = item.attempts + 1;
       if (sendResult.ok) {
@@ -399,6 +418,207 @@ export async function upsertTrackingAttribution(params: {
     });
   } catch (err: any) {
     console.error('[tracking] Falha isolada ao salvar TrackingAttribution:', err?.message);
+  }
+}
+
+async function dispatchOpenAiAdsReservationConfirmed(
+  params: {
+    resNumber: string;
+    merchantOrderId: string;
+    journeyId?: string | null;
+    paymentMethod: string;
+    cieloPaymentStatus?: number | null;
+    reservationStatus?: string | null;
+    operationalStatus?: string | null;
+    amountInCents?: number | null;
+    isSandbox: boolean;
+    bookingData?: any;
+    consent?: ConsentState;
+    attribution?: AttributionPayload;
+  },
+  deps?: DispatchDependencies
+): Promise<DispatchOutcomeItem | null> {
+  const config = deps?.config || getTrackingConfig();
+  const openAiCfg = await loadRuntimeOpenAiAdsConfig(config, Boolean(deps?.config));
+  if (!openAiCfg.enabled || !openAiCfg.apiKey) {
+    return null;
+  }
+
+  const store = deps?.store || prismaOutboxStore;
+  const booking = params.bookingData || {};
+  const car = booking.car || {};
+  const carCode = String(car.carCategoryCode || car.category || booking.carCategory || 'CAR').trim();
+  const isSandboxTx = Boolean(params.isSandbox || config.forceSandbox);
+
+  const amountMinor =
+    typeof params.amountInCents === 'number' &&
+    Number.isSafeInteger(params.amountInCents) &&
+    params.amountInCents > 0
+      ? params.amountInCents
+      : null;
+  const methodUpper = String(params.paymentMethod || '').trim().toUpperCase();
+  const currency = methodUpper === 'CREDIT' || methodUpper === 'PIX' ? 'BRL' : null;
+
+  const rcEval = evaluateEuropcarReservationConfirmed({
+    reservationId: params.resNumber,
+    paymentMethod: params.paymentMethod,
+    reservationStatus: params.reservationStatus,
+    operationalStatus: params.operationalStatus,
+    cieloPaymentStatus: params.cieloPaymentStatus,
+    amountMinor,
+    currency,
+    isSandbox: isSandboxTx,
+    allowSandbox: openAiCfg.validateOnly || process.env.TRACKING_ALLOW_HOMOLOG_EVENTS === 'true',
+  });
+
+  if (!rcEval.eligible || !rcEval.eventId || !rcEval.payload) {
+    return null;
+  }
+
+  const destination: OutboxDestination = 'OPENAI_ADS_CAPI';
+  const eventId = rcEval.eventId;
+  const dedupeKey = makeOutboxDedupeKey(destination, 'order_created', eventId);
+
+  try {
+    const existing = await store.findByDedupeKey(dedupeKey);
+    if (existing) {
+      return {
+        destination,
+        status: 'DUPLICATE',
+        reason: `ALREADY_RECORDED:${existing.status}`,
+        eventId,
+      };
+    }
+
+    const consent = params.consent || getDefaultRestrictiveConsent();
+    const consentCheck = canDispatchForDestination(consent, destination);
+    const oppref = params.attribution?.lastTouch?.oppref || params.attribution?.firstTouch?.oppref || undefined;
+
+    const payload = buildOpenAiAdsOrderCreatedPayload({
+      eventId,
+      sourceUrl: 'https://www.europcar.com.br/obrigado',
+      oppref,
+      amountMinor: rcEval.payload.reservation_value_minor ?? null,
+      currency: rcEval.payload.reservation_currency ?? null,
+      itemId: carCode,
+      validateOnly: openAiCfg.validateOnly,
+    });
+
+    const sanitizedStored = sanitizePayloadForStorage({
+      openaiPayload: payload,
+      consent,
+    });
+
+    if (!consentCheck.allowed) {
+      await store.create({
+        eventId,
+        eventName: 'order_created',
+        destination,
+        status: 'SKIPPED',
+        skipReason: consentCheck.reason || 'MARKETING_CONSENT_DENIED',
+        dedupeKey,
+        transactionId: params.merchantOrderId,
+        journeyId: params.journeyId || null,
+        resNumber: params.resNumber,
+        isSandbox: isSandboxTx,
+        valueBRL:
+          typeof rcEval.payload.reservation_value_minor === 'number'
+            ? Number((rcEval.payload.reservation_value_minor / 100).toFixed(2))
+            : null,
+        currency: rcEval.payload.reservation_currency || 'BRL',
+        payloadJson: sanitizedStored,
+        attempts: 0,
+        maxAttempts: 5,
+      });
+      return {
+        destination,
+        status: 'SKIPPED',
+        reason: consentCheck.reason || 'MARKETING_CONSENT_DENIED',
+        eventId,
+      };
+    }
+
+    let record: OutboxRecord;
+    try {
+      record = await store.create({
+        eventId,
+        eventName: 'order_created',
+        destination,
+        status: 'PROCESSING',
+        dedupeKey,
+        transactionId: params.merchantOrderId,
+        journeyId: params.journeyId || null,
+        resNumber: params.resNumber,
+        isSandbox: isSandboxTx,
+        valueBRL:
+          typeof rcEval.payload.reservation_value_minor === 'number'
+            ? Number((rcEval.payload.reservation_value_minor / 100).toFixed(2))
+            : null,
+        currency: rcEval.payload.reservation_currency || 'BRL',
+        payloadJson: sanitizedStored,
+        attempts: 1,
+        maxAttempts: 5,
+      });
+    } catch (createErr: any) {
+      if (createErr?.code === 'P2002') {
+        return {
+          destination,
+          status: 'DUPLICATE',
+          reason: 'UNIQUE_CONSTRAINT_P2002',
+          eventId,
+        };
+      }
+      throw createErr;
+    }
+
+    const sendResult = await sendOpenAiAdsOrderCreatedEvent(payload, {
+      config: openAiCfg,
+      fetchImpl: deps?.fetchImpl,
+    });
+
+    if (sendResult.ok) {
+      await store.update(record.id, {
+        status: 'SENT',
+        responseStatus: sendResult.httpStatus ?? 200,
+        sentAt: new Date(),
+        skipReason: openAiCfg.validateOnly ? 'VALIDATE_ONLY' : null,
+        lastError: null,
+      });
+      return {
+        destination,
+        status: 'SENT',
+        reason: openAiCfg.validateOnly ? 'VALIDATE_ONLY' : undefined,
+        eventId,
+      };
+    }
+
+    const httpStatus = sendResult.httpStatus ?? 0;
+    const isPermanentClientError = httpStatus >= 400 && httpStatus < 500 && httpStatus !== 429;
+    const nextRetryAt = isPermanentClientError
+      ? null
+      : new Date(Date.now() + BACKOFF_SECONDS[0] * 1000);
+
+    await store.update(record.id, {
+      status: 'FAILED',
+      responseStatus: httpStatus || null,
+      lastError: String(sendResult.error || 'OPENAI_ADS_DISPATCH_ERROR').slice(0, 500),
+      nextRetryAt,
+    });
+
+    return {
+      destination,
+      status: 'FAILED',
+      reason: sendResult.error,
+      eventId,
+    };
+  } catch (err: any) {
+    console.error('[tracking] Falha isolada ao disparar OpenAI Ads CAPI:', err?.message);
+    return {
+      destination,
+      status: 'FAILED',
+      reason: String(err?.message || 'INTERNAL_OPENAI_ADS_ERROR'),
+      eventId,
+    };
   }
 }
 
@@ -530,6 +750,11 @@ export async function dispatchReservationOutcome(
       deps
     );
     dispatched.push(...sbItems);
+  }
+
+  const openAiItem = await dispatchOpenAiAdsReservationConfirmed(params, deps);
+  if (openAiItem) {
+    dispatched.push(openAiItem);
   }
 
   return { eligibility, dispatched };
