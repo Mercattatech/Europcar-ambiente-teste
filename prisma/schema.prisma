@@ -59,9 +59,16 @@ model LocalReservation {
   customerData      Json
   amountInCents     Int?
   status            String
-  operationalStatus String?  @default("R") // R, S, CF, CC, CP, CO, TD, NS
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  operationalStatus  String?  @default("R") // R, S, CF, CC, CP, CO, TD, NS
+  netAmount          Decimal? @map("net_amount")          @db.Decimal(12, 2)
+  netCurrency        String?  @map("net_currency")
+  markupAmount       Decimal? @map("markup_amount")       @db.Decimal(12, 2)
+  exchangeRate       Decimal? @map("exchange_rate")       @db.Decimal(12, 6)
+  totalAmount        Decimal? @map("total_amount")        @db.Decimal(12, 2)
+  totalAmountBrl     Decimal? @map("total_amount_brl")    @db.Decimal(12, 2)
+  xrsQuoteBreakdown  Json?    @map("xrs_quote_breakdown")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
 }
 
 model LogXRS {
@@ -223,6 +230,7 @@ model Promotion {
   discountValue Float?    // e.g 20 for 20%
   imageUrl      String?
   contractID    String?   // Europcar XRS contract code e.g. "45944876"
+  rulesJson     Json?     @map("rules_json")
   startDate     DateTime?
   endDate       DateTime?
   isActive      Boolean   @default(true)
@@ -477,6 +485,10 @@ model Coupon {
   couponType      String   @default("PROMOTIONAL") // INFLUENCER | COMPANY | INDIVIDUAL | AFFILIATE | EMPLOYEE | CLIENT | CAMPAIGN | COURTESY | FREE | PROMOTIONAL | OTHER
   discountType    String   @default("PERCENTAGE")  // PERCENTAGE | FIXED_VALUE | FREE
   discountValue   Float?   // ex: 10 (10%) ou 50.00 (R$50)
+  nationalDiscountPercent Float? // Percentual específico para reservas nacionais (Brasil POA)
+  internationalDiscountPercent Float? // Percentual específico para reservas internacionais (abatido do markup no Base Rate)
+  requirePremiumForInternational Boolean @default(false) // Opcional: exigir Tarifa Premium (Franquia Zero) no exterior
+  applyOnlyToBaseRate Boolean @default(true) // Desconto incide apenas no Base Rate (nunca extras/proteções)
   maxDiscount     Float?   // Teto do desconto (ex: R$300 em cupom de 20%)
 
   // Regras comerciais
@@ -546,6 +558,10 @@ model CouponUsage {
   couponCodeSnapshot  String
   discountTypeSnapshot String?
   discountValueSnapshot Float?
+  scopeSnapshot       String?  // NATIONAL | INTERNATIONAL
+  baseRateValue       Float?   // Valor do Base Rate utilizado na apuração
+  appliedPercent      Float?   // Percentual efetivamente descontado
+  premiumTariffApplied Boolean @default(false)
 
   // Valores
   originalValue       Float    // Valor original do pedido
@@ -732,3 +748,441 @@ model RejectionCodeDictionary {
   @@map("rejection_code_dictionary")
 }
 
+// ── Autenticação de Dois Fatores (2FA) por E-mail & Auditoria de Segurança ──
+model TwoFactorChallenge {
+  id           String    @id @default(uuid())
+  email        String
+  userId       String?
+  purpose      String    // LOGIN | STEP_UP | RESERVATION_ACTION | PARTNER_PORTAL | PROFILE_CHANGE
+  actionScope  String    @default("")
+  codeHash     String
+  attempts     Int       @default(0)
+  maxAttempts  Int       @default(5)
+  expiresAt    DateTime
+  consumedAt   DateTime?
+  stepUpUsedAt DateTime?
+  ipAddress    String?
+  userAgent    String?   @db.Text
+  createdAt    DateTime  @default(now())
+
+  @@index([email, purpose, actionScope])
+  @@index([expiresAt])
+  @@index([createdAt])
+}
+
+model SecurityAuditLog {
+  id          String   @id @default(uuid())
+  actorEmail  String
+  actorUserId String?
+  event       String   // 2FA_SENT | 2FA_VERIFIED | 2FA_FAILED | STEP_UP_ACTION | SECURITY_ALERT
+  scope       String   @default("")
+  metadata    Json?
+  ipAddress   String?
+  userAgent   String?  @db.Text
+  createdAt   DateTime @default(now())
+
+  @@index([actorEmail])
+  @@index([event])
+  @@index([createdAt])
+}
+
+
+
+// ── Tokens individuais de acesso ao MCP (um por usuário, revogáveis, com log) ──
+model McpToken {
+  id          String    @id @default(uuid())
+  name        String
+  tokenHash   String    @unique
+  tokenPrefix String
+  userId      String
+  userEmail   String
+  createdBy   String
+  scope       String    @default("READ") // READ | WRITE
+  allowedIps  String    @default("")
+  expiresAt   DateTime?
+  revokedAt   DateTime?
+  revokedBy   String?
+  lastUsedAt  DateTime?
+  lastUsedIp  String?
+  useCount    Int       @default(0)
+  createdAt   DateTime  @default(now())
+
+  @@index([userId])
+}
+
+// ── Outbox transacional e deduplicação persistente de eventos de tracking (Meta CAPI / GA4 / Browser) ──
+model TrackingEventOutbox {
+  id             String    @id @default(cuid())
+  eventId        String
+  eventName      String
+  destination    String    // META_CAPI | GA4_MP | BROWSER_VERIFIED
+  status         String    @default("PENDING") // PENDING | PROCESSING | SENT | FAILED | SKIPPED
+  skipReason     String?
+  dedupeKey      String    @unique
+  transactionId  String?
+  journeyId      String?
+  resNumber      String?
+  isSandbox      Boolean   @default(false)
+  valueBRL       Float?
+  currency       String?   @default("BRL")
+  payloadJson    Json?
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(5)
+  nextRetryAt    DateTime?
+  lastError      String?   @db.Text
+  responseStatus Int?
+  sentAt         DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, nextRetryAt])
+  @@index([eventName])
+  @@index([resNumber])
+  @@index([createdAt])
+}
+
+// ── Atribuição First-Touch / Last-Touch e snapshot de consentimento LGPD ──
+model TrackingAttribution {
+  id              String   @id @default(cuid())
+  sessionId       String   @unique
+  journeyId       String?
+  merchantOrderId String?
+  resNumber       String?
+  firstTouch      Json?
+  lastTouch       Json?
+  fbp             String?
+  fbc             String?
+  gaClientId      String?
+  consentSnapshot Json?
+  deviceType      String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([resNumber])
+  @@index([merchantOrderId])
+  @@index([journeyId])
+}
+
+// ============================================================================
+// EUROPCAR SEO & GEO ENGINE — Modelos Aditivos
+// ============================================================================
+
+model SeoSettings {
+  id                       String   @id @default(cuid())
+  canonicalUrl             String   @default("https://europcar.com.br")
+  canonicalRedirectEnabled Boolean  @default(false)
+  defaultTitleTemplate     String   @default("%s | Europcar Brasil")
+  defaultDescription       String?  @db.Text
+  organizationJson         Json?
+  crawlerPolicyJson        Json?
+  llmsTxtEnabled           Boolean  @default(true)
+  searchConsoleConfigJson  Json?
+  updatedBy                String?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+}
+
+model SeoPage {
+  id                 String           @id @default(cuid())
+  slug               String
+  locale             String           @default("pt-BR")
+  category           String           @default("commercial")
+  parentSlug         String?
+  adminName          String
+  title              String
+  h1                 String
+  subtitle           String?
+  content            String           @db.Text
+  heroImageUrl       String?
+  heroImageAlt       String?
+  metaTitle          String
+  metaDescription    String           @db.Text
+  canonicalUrl       String?
+  ogTitle            String?
+  ogDescription      String?          @db.Text
+  ogImageUrl         String?
+  indexable          Boolean          @default(true)
+  follow             Boolean          @default(true)
+  faqsJson           Json?
+  internalLinksJson  Json?
+  ctaLabel           String?
+  ctaHref            String?
+  bookingStationCode String?
+  bookingStationName String?
+  authorName         String?
+  reviewerName       String?
+  status             String           @default("DRAFT") // DRAFT | IN_REVIEW | APPROVED | SCHEDULED | PUBLISHED | ARCHIVED
+  scheduledAt        DateTime?
+  publishedAt        DateTime?
+  revision           Int              @default(1)
+  createdBy          String?
+  updatedBy          String?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+  versions           SeoPageVersion[]
+
+  @@unique([locale, slug])
+  @@index([status, locale])
+  @@index([indexable])
+}
+
+model SeoPageVersion {
+  id           String   @id @default(cuid())
+  pageId       String
+  page         SeoPage  @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  revision     Int
+  snapshotJson Json
+  changeNote   String?
+  createdBy    String?
+  createdAt    DateTime @default(now())
+
+  @@index([pageId, revision])
+}
+
+model SeoDestination {
+  id                    String    @id @default(cuid())
+  slug                  String
+  locale                String    @default("pt-BR")
+  continent             String    @default("América do Sul")
+  country               String
+  countryCode           String    @default("BR")
+  region                String?
+  city                  String?
+  iataCode              String?
+  stationCode           String?
+  stationName           String?
+  currency              String    @default("BRL")
+  isInternational       Boolean   @default(false)
+  commercialIntro       String    @db.Text
+  touristGuide          String?   @db.Text
+  pickupInfo            String?   @db.Text
+  returnInfo            String?   @db.Text
+  documentationInfo     String?   @db.Text
+  trafficRules          String?   @db.Text
+  tollsInfo             String?   @db.Text
+  parkingInfo           String?   @db.Text
+  vehicleCategoriesJson Json?
+  faqsJson              Json?
+  sourcesJson           Json?
+  heroImageUrl          String?
+  metaTitle             String
+  metaDescription       String    @db.Text
+  canonicalUrl          String?
+  indexable             Boolean   @default(true)
+  status                String    @default("PUBLISHED")
+  reviewedAt            DateTime?
+  publishedAt           DateTime?
+  createdBy             String?
+  updatedBy             String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@unique([locale, slug])
+  @@index([status, isInternational])
+}
+
+model SeoStation {
+  id                String    @id @default(cuid())
+  slug              String
+  locale            String    @default("pt-BR")
+  stationCode       String
+  name              String
+  address           String
+  city              String
+  state             String?
+  postalCode        String?
+  country           String    @default("BR")
+  phone             String
+  openingHoursJson  Json?
+  latitude          Float?
+  longitude         Float?
+  servicesJson      Json?
+  pickupInfo        String?   @db.Text
+  returnInfo        String?   @db.Text
+  parkingInfo       String?   @db.Text
+  accessibilityInfo String?   @db.Text
+  gbpUrl            String?
+  heroImageUrl      String?
+  metaTitle         String
+  metaDescription   String    @db.Text
+  indexable         Boolean   @default(true)
+  status            String    @default("PUBLISHED")
+  publishedAt       DateTime?
+  createdBy         String?
+  updatedBy         String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([locale, slug])
+  @@index([stationCode])
+  @@index([status])
+}
+
+model SeoArticle {
+  id                      String    @id @default(cuid())
+  slug                    String
+  locale                  String    @default("pt-BR")
+  clusterSlug             String
+  category                String
+  title                   String
+  directAnswer            String    @db.Text
+  summary                 String    @db.Text
+  content                 String    @db.Text
+  tableDataJson           Json?
+  faqsJson                Json?
+  sourcesJson             Json?
+  relatedDestinationsJson Json?
+  ctaLabel                String?
+  ctaHref                 String?
+  authorName              String?
+  reviewerName            String?
+  metaTitle               String
+  metaDescription         String    @db.Text
+  canonicalUrl            String?
+  indexable               Boolean   @default(true)
+  status                  String    @default("PUBLISHED")
+  reviewedAt              DateTime?
+  publishedAt             DateTime?
+  createdBy               String?
+  updatedBy               String?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+
+  @@unique([locale, slug])
+  @@index([clusterSlug, status])
+}
+
+model SeoRedirect {
+  id         String   @id @default(cuid())
+  sourcePath String   @unique
+  targetUrl  String
+  statusCode Int      @default(301)
+  active     Boolean  @default(true)
+  reason     String?
+  hits       Int      @default(0)
+  createdBy  String?
+  updatedBy  String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([active])
+}
+
+model SeoAudit {
+  id           String          @id @default(cuid())
+  healthScore  Int
+  pagesScanned Int
+  p0Count      Int             @default(0)
+  p1Count      Int             @default(0)
+  p2Count      Int             @default(0)
+  summaryJson  Json?
+  createdBy    String?
+  createdAt    DateTime        @default(now())
+  issues       SeoAuditIssue[]
+
+  @@index([createdAt])
+}
+
+model SeoAuditIssue {
+  id             String   @id @default(cuid())
+  auditId        String
+  audit          SeoAudit @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  url            String
+  issueType      String
+  severity       String   // P0 | P1 | P2
+  evidence       String   @db.Text
+  recommendation String   @db.Text
+  status         String   @default("OPEN") // OPEN | RESOLVED | IGNORED
+  createdAt      DateTime @default(now())
+
+  @@index([auditId, severity])
+  @@index([status])
+}
+
+model SeoPerformanceSnapshot {
+  id             String   @id @default(cuid())
+  propertyUrl    String
+  periodDays     Int
+  clicks         Int      @default(0)
+  impressions    Int      @default(0)
+  ctr            Float    @default(0)
+  avgPosition    Float    @default(0)
+  topQueriesJson Json?
+  topPagesJson   Json?
+  byCountryJson  Json?
+  byDeviceJson   Json?
+  syncedAt       DateTime @default(now())
+
+  @@index([propertyUrl, syncedAt])
+}
+
+model SeoPublishLog {
+  id          String   @id @default(cuid())
+  entityType  String
+  entityId    String
+  action      String
+  actorEmail  String
+  diffSummary String?  @db.Text
+  createdAt   DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
+
+model ReservationEvent {
+  id                 String   @id @default(uuid())
+  eventKey           String?  @unique @map("event_key")
+  eventType          String   @map("event_type")
+  eventAt            DateTime @default(now()) @map("event_at")
+  source             String
+  reason             String?  @db.Text
+
+  reservationId      String?  @map("reservation_id")
+  resNumber          String?  @map("res_number")
+  merchantOrderId    String?  @map("merchant_order_id")
+  previousStatus     String?  @map("previous_status")
+  newStatus          String?  @map("new_status")
+  previousOpStatus   String?  @map("previous_op_status")
+  newOpStatus        String?  @map("new_op_status")
+
+  customerName       String?  @map("customer_name")
+  customerEmail      String?  @map("customer_email")
+  customerPhone      String?  @map("customer_phone")
+  customerDocument   String?  @map("customer_document")
+
+  pickupStation      String?  @map("pickup_station")
+  returnStation      String?  @map("return_station")
+  pickupDate         String?  @map("pickup_date")
+  returnDate         String?  @map("return_date")
+  carCategory        String?  @map("car_category")
+  carName            String?  @map("car_name")
+  contractId         String?  @map("contract_id")
+  tariffType         String?  @map("tariff_type")
+  paymentMethod      String?  @map("payment_method")
+
+  currency           String?
+  exchangeRate       Decimal? @map("exchange_rate") @db.Decimal(12, 6)
+  originalXrsBrl     Decimal? @map("original_xrs_brl") @db.Decimal(12, 2)
+  originalXrsLocal   Decimal? @map("original_xrs_local") @db.Decimal(12, 2)
+  markupBaseBrl      Decimal? @map("markup_base_brl") @db.Decimal(12, 2)
+  clientTotalBrl     Decimal? @map("client_total_brl") @db.Decimal(12, 2)
+  cieloPaidBrl       Decimal? @map("cielo_paid_brl") @db.Decimal(12, 2)
+  onlineXrsBrl       Decimal? @map("online_xrs_brl") @db.Decimal(12, 2)
+  counterXrsBrl      Decimal? @map("counter_xrs_brl") @db.Decimal(12, 2)
+  markupRealBrl      Decimal? @map("markup_real_brl") @db.Decimal(12, 2)
+  markupRealPercent  Decimal? @map("markup_real_percent") @db.Decimal(8, 2)
+  adminMarkupPercent Decimal? @map("admin_markup_percent") @db.Decimal(8, 2)
+  couponCode         String?  @map("coupon_code")
+  couponDiscountBrl  Decimal? @map("coupon_discount_brl") @db.Decimal(12, 2)
+  commissionBrl      Decimal? @map("commission_brl") @db.Decimal(12, 2)
+
+  sellerId           String?  @map("seller_id")
+  metadata           Json?
+  createdAt          DateTime @default(now()) @map("created_at")
+
+  @@index([eventAt])
+  @@index([eventType])
+  @@index([resNumber])
+  @@index([reservationId])
+  @@index([pickupStation])
+}

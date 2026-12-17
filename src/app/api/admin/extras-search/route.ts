@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/authOptions';
+import { checkAdmin } from '@/lib/checkAdmin';
 import { DEFAULT_PACKAGE_MATRIX, sanitizeMatrix } from '@/lib/europcar/protectionPackages';
 
 /**
@@ -18,18 +17,9 @@ const DISABLED_EXTRAS_KEY = 'extras_search_disabled_extras';
 // Matriz: quais códigos XRS formam cada pacote (Básica/Conforto/Premium). JSON; ausente = padrão.
 const PACKAGE_MATRIX_KEY = 'extras_search_package_matrix';
 const ALL_KEYS = [PROTECTIONS_KEY, EXTRAS_KEY, DISABLED_PROTECTIONS_KEY, DISABLED_EXTRAS_KEY, PACKAGE_MATRIX_KEY];
-const ADMIN_EMAILS = ["grupomercatta@gmail.com", "matheus@grupomercatta.com.br", "matheusconti@gmail.com", "matheus@grupomercatta.com", "admin@mercatta.com.br"];
 
 export const dynamic = 'force-dynamic';
 const NO_STORE = { 'Cache-Control': 'no-store, max-age=0' };
-
-async function checkAdmin() {
-  const session = await getServerSession(authOptions);
-  if (!session?.user?.email) return false;
-  if (ADMIN_EMAILS.includes(session.user.email)) return true;
-  const dbUser = await prisma.user.findUnique({ where: { email: session.user.email } });
-  return (dbUser?.role === 'ADMIN' || dbUser?.role === 'VENDEDOR_ADMIN') && dbUser?.status !== 'BLOCKED';
-}
 
 const isEnabled = (value?: string | null) => value !== 'false'; // ausente = ativo
 

@@ -110,13 +110,20 @@ export function computeReservationMetrics(res: any, parsedCustomerData?: any): P
   });
 
   if (oneWayItem) {
-    const rawVal = parseFloat(oneWayItem.rentalPriceInBookingCurrencyAI || oneWayItem.priceInBookingCurrency || oneWayItem.price || '0');
-    if (carCurrency === 'BRL' || isBrazilStation) {
-      oneWayFeeBRL = rawVal;
-      oneWayFeeEUR = exchangeRate > 0 ? rawVal / exchangeRate : 0;
-    } else {
-      oneWayFeeEUR = rawVal;
-      oneWayFeeBRL = exchangeRate > 0 ? rawVal * exchangeRate : rawVal;
+    const rawBrl = parseFloat(oneWayItem.rentalPriceInBookingCurrencyAI || oneWayItem.priceInBookingCurrency || '0');
+    const rawLocal = parseFloat(oneWayItem.rentalPriceAI || oneWayItem.price || '0');
+    if (rawBrl > 0) {
+      // rentalPriceInBookingCurrencyAI e priceInBookingCurrency já vêm convertidos em BRL pelo XRS
+      oneWayFeeBRL = rawBrl;
+      oneWayFeeEUR = rawLocal > 0 ? rawLocal : (exchangeRate > 0 ? rawBrl / exchangeRate : 0);
+    } else if (rawLocal > 0) {
+      if (carCurrency === 'BRL' || isBrazilStation) {
+        oneWayFeeBRL = rawLocal;
+        oneWayFeeEUR = exchangeRate > 0 ? rawLocal / exchangeRate : 0;
+      } else {
+        oneWayFeeEUR = rawLocal;
+        oneWayFeeBRL = exchangeRate > 0 ? rawLocal * exchangeRate : rawLocal;
+      }
     }
   } else if (parsed?.taxaDevolucao || booking?.taxaDevolucao || parsed?.oneWayFee || booking?.oneWayFee) {
     const rawVal = parseFloat(parsed?.taxaDevolucao || booking?.taxaDevolucao || parsed?.oneWayFee || booking?.oneWayFee || '0');
@@ -175,8 +182,10 @@ export function computeReservationMetrics(res: any, parsedCustomerData?: any): P
   const explicitCounterChargesBRL = quoteInsurances
     .filter((i: any) => i.paidBy === 'counter' || i.paidBy === 'business' || AIRPORT_CODES.includes(String(i.code || '').toUpperCase()))
     .reduce((sum: number, i: any) => {
-      const v = parseFloat(i.rentalPriceInBookingCurrencyAI || i.priceInBookingCurrency || i.price || '0');
-      const inBRL = (carCurrency === 'BRL' || isBrazilStation) ? v : (exchangeRate > 0 ? v * exchangeRate : v);
+      const brlVal = parseFloat(i.rentalPriceInBookingCurrencyAI || i.priceInBookingCurrency || '0');
+      if (brlVal > 0) return sum + brlVal;
+      const localVal = parseFloat(i.rentalPriceAI || i.price || '0');
+      const inBRL = (carCurrency === 'BRL' || isBrazilStation) ? localVal : (exchangeRate > 0 ? localVal * exchangeRate : localVal);
       return sum + inBRL;
     }, 0);
 

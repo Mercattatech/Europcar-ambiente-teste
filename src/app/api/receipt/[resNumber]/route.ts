@@ -59,9 +59,9 @@ export async function GET(
   const carCategory  = car?.carCategoryCode || '—';
   const paymentMethod = cd?.paymentMethod || 'CREDIT';
 
-  // ── Valor local (moeda do país) ────────────────────────────
+  // ── Valor local (moeda original da cotação, ex.: EUR, ZAR, USD, CHF, BRL) ───
   const voucherAmount   = parseFloat(car?.totalRateEstimate || car?.total || '0');
-  const voucherCurrency = car?.bookingCurrencyOfTotalRateEstimate || car?.currency || lc.currency;
+  const voucherCurrency = String(car?.currency || lc.currency || 'EUR').toUpperCase();
   const localLc         = getReceiptLocale(country);
 
   // Formata em moeda local (se currency do car bater com o país) ou usa a do locale

@@ -5,6 +5,13 @@ import { useEffect, useState, Suspense } from "react";
 import Link from "next/link";
 import PaymentSplitBlocks from "@/components/checkout/PaymentSplitBlocks";
 import type { PaymentSplit } from "@/lib/europcar/paymentSplit";
+import { pushSafeDataLayerEvent, readBrowserConsent, trackMetaSinglePixel } from "@/lib/tracking/browser";
+import {
+  BROWSER_GTM_RESERVATION_DESTINATION,
+  EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+} from "@/lib/tracking/reservationConfirmedEvent";
+
+const claimedReservationConfirmedIds = new Set<string>();
 
 function ObrigadoContent() {
   const searchParams = useSearchParams();
@@ -39,6 +46,7 @@ function ObrigadoContent() {
 
   // Regra on-line (payer ba) × balcão — gravada pelo checkout antes do redirecionamento
   const [paymentSplit, setPaymentSplit] = useState<PaymentSplit | null>(null);
+  const [savedCoupon, setSavedCoupon] = useState<{ code: string; scope?: string; appliedPercent?: number; discountBRL?: number; discountLabel?: string } | null>(null);
   useEffect(() => {
     if (!resNumber) return;
     try {
@@ -46,39 +54,184 @@ function ObrigadoContent() {
       const parsed = raw ? JSON.parse(raw) : null;
       if (parsed?.version === 1) setPaymentSplit(parsed);
     } catch { /* ignora */ }
+    try {
+      const rawCoupon = sessionStorage.getItem(`europcar_coupon_${resNumber}`);
+      const parsedCoupon = rawCoupon ? JSON.parse(rawCoupon) : null;
+      if (parsedCoupon?.code && Number(parsedCoupon?.discountBRL) > 0) {
+        setSavedCoupon(parsedCoupon);
+      }
+    } catch { /* ignora */ }
   }, [resNumber]);
 
-  // Fire Google conversion event once
+  // Disparo verificado exclusivamente pelo backend (nunca confia em parâmetros de URL)
+  // Garante idempotência persistente no banco + proteção contra duplicidade e sandbox.
   useEffect(() => {
     if (conversionFired || !resNumber) return;
-    try {
-      const w = window as any;
-      if (typeof w.gtag === "function") {
-        w.gtag("event", "purchase", {
-          transaction_id: resNumber,
-          value: amountBRL,
-          currency: "BRL",
-          items: [{ item_name: "Reserva Europcar", quantity: 1 }],
-        });
-        console.log(`[obrigado] ✅ gtag purchase event fired: ${resNumber} R$ ${amountBRL}`);
+
+    let cancelled = false;
+    const fireVerifiedConversion = async () => {
+      try {
+        let tk = searchParams.get("tk") || "";
+        if (!tk) {
+          try {
+            tk = sessionStorage.getItem(`europcar_conversion_tk_${resNumber}`) || "";
+          } catch { /* ignore */ }
+        }
+        if (!tk) {
+          setConversionFired(true);
+          return;
+        }
+
+        const res = await fetch(
+          `/api/tracking/verify-conversion?res=${encodeURIComponent(resNumber)}&tk=${encodeURIComponent(tk)}`,
+          { cache: "no-store" }
+        );
+        if (!res.ok || cancelled) {
+          setConversionFired(true);
+          return;
+        }
+
+        const verifiedData = await res.json();
+        if (!verifiedData?.verified) {
+          setConversionFired(true);
+          return;
+        }
+
+        // 1. Tags existentes (Google Ads, GA4 e Meta) — preservadas sem alteração de comportamento
+        let existingDone =
+          verifiedData.isSandbox ||
+          verifiedData.alreadySentBrowser ||
+          (!verifiedData.eligibleForPurchase && !verifiedData.eligibleForReservationConfirmed);
+
+        if (
+          !verifiedData.isSandbox &&
+          !verifiedData.alreadySentBrowser &&
+          verifiedData.consentAllowed &&
+          verifiedData.dataLayerEvent &&
+          (verifiedData.eligibleForPurchase || verifiedData.eligibleForReservationConfirmed)
+        ) {
+          // Envio único centralizado via dataLayer (GTM consome e evita disparo duplo gtag+dataLayer)
+          const pushed = pushSafeDataLayerEvent({
+            event: verifiedData.dataLayerEvent,
+            event_id: verifiedData.eventId,
+            transaction_id: verifiedData.transactionId,
+            payment_method: verifiedData.paymentMethod,
+            ecommerce: {
+              transaction_id: verifiedData.transactionId,
+              value: verifiedData.value,
+              currency: verifiedData.currency || "BRL",
+              items: verifiedData.items || [{ item_name: "Reserva Europcar", quantity: 1 }],
+            },
+          });
+
+          // Pixel Meta Browser (opcional e estritamente direcionado ao Pixel oficial 2293361004832895)
+          if (verifiedData.marketingAllowed) {
+            trackMetaSinglePixel(
+              verifiedData.eventName,
+              {
+                value: verifiedData.value,
+                currency: verifiedData.currency || "BRL",
+                content_ids: (verifiedData.items || []).map((i: any) => i.item_id),
+                content_type: "product",
+                order_id: verifiedData.transactionId,
+              },
+              verifiedData.eventId,
+              verifiedData.eventName !== "Purchase"
+            );
+          }
+
+          if (pushed) {
+            await fetch("/api/tracking/verify-conversion", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                res: resNumber,
+                tk,
+                eventId: verifiedData.eventId,
+                eventName: verifiedData.eventName,
+              }),
+            }).catch(() => {});
+            existingDone = true;
+          }
+        }
+
+        // 2. Evento dedicado GTM: europcar_reservation_confirmed (sem PII, dedupe atômico + consentimento)
+        const rc = verifiedData.reservationConfirmed;
+        let rcDone = !rc?.eligible || Boolean(rc?.alreadySent);
+        if (
+          rc?.eligible &&
+          !rc.alreadySent &&
+          rc.consentAllowed &&
+          rc.eventId &&
+          rc.payload?.event === EUROPCAR_RESERVATION_CONFIRMED_EVENT &&
+          rc.payload?.reservation_id
+        ) {
+          const resId = String(rc.payload.reservation_id);
+          const browserConsent = readBrowserConsent();
+          const hasBrowserConsent =
+            browserConsent.decided && (browserConsent.analytics || browserConsent.marketing);
+          let alreadySentLocal = false;
+          try {
+            alreadySentLocal = localStorage.getItem(`europcar_res_confirmed_${resId}`) === "1";
+          } catch {
+            alreadySentLocal = false;
+          }
+
+          if (alreadySentLocal) {
+            rcDone = true;
+          } else if (hasBrowserConsent && !claimedReservationConfirmedIds.has(resId)) {
+            claimedReservationConfirmedIds.add(resId);
+            try {
+              const claimRes = await fetch("/api/tracking/verify-conversion", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  res: resNumber,
+                  tk,
+                  eventId: rc.eventId,
+                  eventName: EUROPCAR_RESERVATION_CONFIRMED_EVENT,
+                  destination: BROWSER_GTM_RESERVATION_DESTINATION,
+                  isSandbox: Boolean(verifiedData.isSandbox),
+                }),
+              });
+              const claimJson = claimRes.ok ? await claimRes.json().catch(() => null) : null;
+              if (claimJson?.ok === true && claimJson?.deduplicated === false) {
+                try {
+                  localStorage.setItem(`europcar_res_confirmed_${resId}`, "1");
+                } catch { /* ignore */ }
+                pushSafeDataLayerEvent(rc.payload);
+                rcDone = true;
+              } else if (claimJson?.deduplicated === true) {
+                try {
+                  localStorage.setItem(`europcar_res_confirmed_${resId}`, "1");
+                } catch { /* ignore */ }
+                rcDone = true;
+              } else {
+                claimedReservationConfirmedIds.delete(resId);
+              }
+            } catch {
+              claimedReservationConfirmedIds.delete(resId);
+            }
+          }
+        }
+
+        if (existingDone && rcDone) {
+          try {
+            sessionStorage.removeItem(`europcar_conversion_tk_${resNumber}`);
+          } catch { /* ignore */ }
+        }
+      } catch (e) {
+        console.error("[obrigado] Erro isolado na verificação de conversão:", e);
+      } finally {
+        if (!cancelled) setConversionFired(true);
       }
-      // Also push to dataLayer for GTM
-      if (w.dataLayer) {
-        w.dataLayer.push({
-          event: "purchase",
-          ecommerce: {
-            transaction_id: resNumber,
-            value: amountBRL,
-            currency: "BRL",
-            items: [{ item_name: "Reserva Europcar", quantity: 1 }],
-          },
-        });
-      }
-    } catch (e) {
-      console.error("[obrigado] Error firing conversion:", e);
-    }
-    setConversionFired(true);
-  }, [resNumber, amountBRL, conversionFired]);
+    };
+
+    fireVerifiedConversion();
+    return () => {
+      cancelled = true;
+    };
+  }, [resNumber, searchParams, conversionFired]);
 
   const methodLabel: Record<string, string> = {
     CREDIT: "Cartão de Crédito",
@@ -116,6 +269,22 @@ function ObrigadoContent() {
         {paymentSplit && (
           <div className="text-left mb-6" id="obrigado-payment-split">
             <PaymentSplitBlocks split={paymentSplit} onlineTitle="Pago on-line" />
+          </div>
+        )}
+
+        {savedCoupon && !paymentSplit?.coupon && (
+          <div className="bg-emerald-50 border border-emerald-300 rounded-xl px-4 py-3 mb-6 text-left flex items-center justify-between gap-2" data-testid="obrigado-coupon-banner">
+            <div>
+              <p className="text-xs font-black text-emerald-900">
+                🎉 Cupom {savedCoupon.code} aplicado com sucesso
+              </p>
+              <p className="text-[11px] text-emerald-800">
+                Desconto de {savedCoupon.appliedPercent || 0}% aplicado exclusivamente sobre o Base Rate.
+              </p>
+            </div>
+            <span className="text-xs font-black text-[#008d36] bg-white border border-emerald-200 rounded-lg px-2.5 py-1 shrink-0 whitespace-nowrap">
+              -R$ {(Number(savedCoupon.discountBRL) || 0).toFixed(2).replace(".", ",")}
+            </span>
           </div>
         )}
 

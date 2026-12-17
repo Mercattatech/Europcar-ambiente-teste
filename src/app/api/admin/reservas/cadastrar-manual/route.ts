@@ -4,6 +4,10 @@ import { authOptions } from '@/lib/authOptions';
 import { checkAdmin } from '@/lib/checkAdmin';
 import prisma from '@/lib/prisma';
 import { executeXRSBooking } from '@/lib/europcar/bookXRS';
+import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
+import { isValidXRSDate, isValidXRSTime, isValidXRSStation, isValidXRSCategory } from '@/lib/europcar/validate';
+import { requireStepUp2FA } from '@/lib/security/twoFactor';
+import { recordReservationEvent } from '@/lib/reservations/recordReservationEvent';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,9 +21,10 @@ export const dynamic = 'force-dynamic';
  */
 export async function POST(req: Request) {
   try {
+    const stepUpErr = await requireStepUp2FA(req, 'RESERVATIONS_WRITE', 'Cadastro manual de reserva');
+    if (stepUpErr) return stepUpErr;
     const session = await getServerSession(authOptions);
-    const isAdmin = await checkAdmin().catch(() => false);
-    if (!isAdmin || !session?.user) {
+    if (!session?.user) {
       return NextResponse.json({ error: 'Não autorizado. Apenas administradores.' }, { status: 401 });
     }
 
@@ -78,13 +83,22 @@ export async function POST(req: Request) {
     const cleanCarCategory = String(carCategory).trim().toUpperCase();
     const cleanResNumber = resNumber && typeof resNumber === 'string' && resNumber.trim() ? resNumber.trim() : null;
 
-    if (cleanPickupDate.length !== 8 || cleanReturnDate.length !== 8) {
-      return NextResponse.json({ error: 'Datas devem estar no formato YYYYMMDD ou YYYY-MM-DD.' }, { status: 400 });
+    if (!isValidXRSDate(cleanPickupDate) || !isValidXRSDate(cleanReturnDate) || !isValidXRSTime(cleanPickupTime) || !isValidXRSTime(cleanReturnTime)) {
+      return NextResponse.json({ error: 'Datas ou horários inválidos (use YYYYMMDD e HHMM).' }, { status: 400 });
+    }
+    if (!isValidXRSStation(cleanPickupStation) || !isValidXRSStation(cleanReturnStation)) {
+      return NextResponse.json({ error: 'Código de estação inválido (use o código oficial Europcar, ex.: GRUO02, LIST01).' }, { status: 400 });
+    }
+    if (!isValidXRSCategory(cleanCarCategory)) {
+      return NextResponse.json({ error: 'Categoria ACRISS inválida (deve ter 4 caracteres, ex.: ECMR).' }, { status: 400 });
     }
 
     // Cálculo do valor em centavos
     const numAmountBRL = parseFloat(String(amountBRL || 0)) || 0;
     const amountInCents = Math.round(numAmountBRL * 100);
+    if (amountInCents <= 0 && !cleanResNumber) {
+      return NextResponse.json({ error: 'O valor da reserva deve ser maior que zero.' }, { status: 400 });
+    }
 
     // Resolução de status inicial
     let finalStatus = explicitStatus;
@@ -174,6 +188,17 @@ export async function POST(req: Request) {
         },
       });
 
+      recordReservationEvent({
+        reservation: savedReservation,
+        eventType: 'ALTERADA',
+        source: 'MANUAL_BOOKING',
+        previousStatus: existingReservation.status,
+        newStatus: savedReservation.status,
+        previousOpStatus: existingReservation.operationalStatus,
+        newOpStatus: savedReservation.operationalStatus,
+        reason: 'Reserva atualizada/sobrescrita via cadastro manual admin',
+      }).catch(() => {});
+
       return NextResponse.json({
         success: true,
         action: 'updated',
@@ -220,12 +245,14 @@ export async function POST(req: Request) {
           const updatedOpStatus = xrsResult.isOnRequest ? 'R' : 'CF';
           const updatedStatus = xrsResult.isOnRequest ? 'ON_REQUEST' : savedReservation.status;
 
+          await ensureXrsNetColumns().catch(() => {});
           savedReservation = await prisma.localReservation.update({
             where: { id: savedReservation.id },
             data: {
               resNumber: gwResNumber,
               operationalStatus: updatedOpStatus,
               status: updatedStatus,
+              ...(xrsResult.xrsNetData || {}),
             },
           });
         }
@@ -234,6 +261,15 @@ export async function POST(req: Request) {
         gwError = err.message || 'Erro ao comunicar com o GreenWay Europcar';
       }
     }
+
+    recordReservationEvent({
+      reservation: savedReservation,
+      eventType: 'EMITIDA',
+      source: 'MANUAL_BOOKING',
+      newStatus: savedReservation.status,
+      newOpStatus: savedReservation.operationalStatus,
+      reason: gwSent ? 'Cadastro manual admin + emitida no GreenWay' : 'Cadastro manual no painel admin',
+    }).catch(() => {});
 
     return NextResponse.json({
       success: true,

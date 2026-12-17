@@ -1,17 +1,9 @@
 import { NextResponse } from 'next/server';
+import { checkAdmin } from '@/lib/checkAdmin';
 import prisma from '@/lib/prisma';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/authOptions';
+import { requireStepUp2FA } from '@/lib/security/twoFactor';
 
-const ADMIN_EMAILS = ["grupomercatta@gmail.com", "matheus@grupomercatta.com.br", "matheusconti@gmail.com", "matheus@grupomercatta.com", "admin@mercatta.com.br"];
 
-async function checkAdmin() {
-   const session = await getServerSession(authOptions);
-   if (!session?.user?.email) return false;
-   if (ADMIN_EMAILS.includes(session.user.email)) return true;
-   const dbUser = await prisma.user.findUnique({ where: { email: session.user.email } });
-   return (dbUser?.role === 'ADMIN' || dbUser?.role === 'VENDEDOR_ADMIN') && dbUser?.status !== 'BLOCKED';
-}
 
 export async function GET() {
   if (!(await checkAdmin())) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -30,7 +22,8 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
-  if (!(await checkAdmin())) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const stepUpErr = await requireStepUp2FA(request, 'EMAIL_CONFIG', 'Atualização de templates/gatilhos de e-mail');
+  if (stepUpErr) return stepUpErr;
 
   try {
     const body = await request.json();

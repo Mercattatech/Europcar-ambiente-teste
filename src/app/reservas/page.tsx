@@ -11,13 +11,28 @@ interface Reserva {
   status: string;
   createdAt: string;
   email?: string;
+  driverName?: string;
   pickupDate?: string;
   pickupTime?: string;
   returnDate?: string;
   returnTime?: string;
   pickupStation?: string;
   returnStation?: string;
+  pickupStationName?: string;
+  returnStationName?: string;
+  pickupStationAddress?: string;
+  returnStationAddress?: string;
   car?: string;
+  acrissCode?: string;
+  carSpecs?: string;
+  mileage?: string;
+  protectionsHtml?: string;
+  extrasHtml?: string;
+  franchiseHtml?: string;
+  cashSummaryHtml?: string;
+  valorTotalFormatted?: string;
+  valorPagoOnline?: string;
+  valorBalcao?: string;
   total?: number;
   paymentMethod?: string;
   paymentData?: any;
@@ -206,8 +221,151 @@ export default function MeuPerfil() {
   const [cancelling, setCancelling]       = useState(false);
   const [cancelMsg, setCancelMsg]         = useState('');
 
-  // Voucher modal
+  // Extras pós-emissão (pagos no balcão)
+  const [extrasTarget, setExtrasTarget] = useState<{ resNumber: string; email?: string; car?: string; pickupStation?: string } | null>(null);
+  const [extrasLoading, setExtrasLoading] = useState(false);
+  const [extrasError, setExtrasError] = useState('');
+  const [extrasData, setExtrasData] = useState<any>(null);
+  const [selectedExtraQty, setSelectedExtraQty] = useState<Record<string, number>>({});
+  const [savingExtras, setSavingExtras] = useState(false);
+  const [extrasMsg, setExtrasMsg] = useState('');
+
+  const openExtrasModal = async (target: { resNumber: string; email?: string; car?: string; pickupStation?: string }) => {
+    setExtrasTarget(target);
+    setExtrasLoading(true);
+    setExtrasError('');
+    setExtrasData(null);
+    setSelectedExtraQty({});
+    setExtrasMsg('');
+    try {
+      const res = await fetch('/api/europcar/reservationExtras', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          resNumber: target.resNumber,
+          email: target.email || searchEmail.trim() || session?.user?.email || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao carregar extras disponíveis.');
+      setExtrasData(data);
+      const initQty: Record<string, number> = {};
+      for (const item of data.availableEquipment || []) {
+        initQty[item.code] = item.currentQty || 0;
+      }
+      setSelectedExtraQty(initQty);
+    } catch (err: any) {
+      setExtrasError(err?.message || 'Erro ao consultar extras.');
+    } finally {
+      setExtrasLoading(false);
+    }
+  };
+
+  const handleSaveExtras = async () => {
+    if (!extrasTarget?.resNumber || !extrasData) return;
+    setSavingExtras(true);
+    setExtrasMsg('');
+    try {
+      const available: any[] = extrasData.availableEquipment || [];
+      const equipmentList = available
+        .filter((item) => (selectedExtraQty[item.code] || 0) > 0)
+        .map((item) => ({
+          code: item.code,
+          qty: selectedExtraQty[item.code] || 0,
+          name: item.name,
+          icon: item.icon,
+          price: item.priceLocal,
+          priceBRL: item.priceBRL,
+          totalBRL: item.totalBRL,
+          currency: item.currency || extrasData.currency || 'EUR',
+        }));
+
+      const res = await fetch('/api/europcar/modifyReservation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          resNumber: extrasTarget.resNumber,
+          email: extrasTarget.email || searchEmail.trim() || session?.user?.email || undefined,
+          equipmentList,
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setExtrasMsg('✅ Extras incluídos na reserva com sucesso! Você receberá o comprovante atualizado por e-mail.');
+        loadReservas();
+        // Atualiza lista local dentro do modal para refletir as quantidades recém-salvas
+        setExtrasData((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                availableEquipment: (prev.availableEquipment || []).map((it: any) => ({
+                  ...it,
+                  currentQty: selectedExtraQty[it.code] ?? it.currentQty ?? 0,
+                })),
+              }
+            : prev
+        );
+      } else {
+        setExtrasMsg(`❌ Erro: ${data.error || data.returnCode || 'A Europcar não permitiu incluir estes itens on-line.'}`);
+      }
+    } catch (err: any) {
+      setExtrasMsg(`❌ ${err?.message || 'Erro ao incluir extras.'}`);
+    } finally {
+      setSavingExtras(false);
+    }
+  };
+
+  // Voucher modal (Espelho 100% idêntico ao e-mail)
   const [voucherTarget, setVoucherTarget] = useState<Reserva | null>(null);
+  const [voucherMirrorHtml, setVoucherMirrorHtml] = useState<string>('');
+  const [voucherLoading, setVoucherLoading] = useState<boolean>(false);
+
+  const openVoucherMirror = useCallback(async (r: Reserva, emailHint?: string) => {
+    setVoucherTarget(r);
+    setVoucherMirrorHtml('');
+    if (!r.resNumber) return;
+    setVoucherLoading(true);
+    try {
+      const qEmail = emailHint || r.email || searchEmail || '';
+      const url = `/api/customer/reserva-espelho/${encodeURIComponent(r.resNumber)}${
+        qEmail ? `?email=${encodeURIComponent(qEmail)}` : ''
+      }`;
+      const res = await fetch(url);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.mirrorHtml) {
+          setVoucherMirrorHtml(data.mirrorHtml);
+        }
+      }
+    } catch (e) {
+      console.error('Falha ao carregar espelho da reserva:', e);
+    } finally {
+      setVoucherLoading(false);
+    }
+  }, [searchEmail]);
+
+  const handlePrintVoucher = useCallback(() => {
+    const win = window.open('', '_blank', 'width=820,height=920');
+    if (!win) return;
+    if (voucherMirrorHtml) {
+      win.document.open();
+      win.document.write(voucherMirrorHtml);
+      win.document.close();
+      setTimeout(() => {
+        win.focus();
+        win.print();
+      }, 350);
+      return;
+    }
+    const printContent = document.getElementById('print-area')?.innerHTML || '';
+    win.document.open();
+    win.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Reserva ${voucherTarget?.resNumber || ''}</title></head><body>${printContent}</body></html>`);
+    win.document.close();
+    setTimeout(() => {
+      win.focus();
+      win.print();
+    }, 250);
+  }, [voucherMirrorHtml, voucherTarget]);
 
   // Resend email modal
   const [resendTarget, setResendTarget]   = useState<Reserva | null>(null);
@@ -409,81 +567,299 @@ export default function MeuPerfil() {
   // ── Render ──
   return (
     <>
-      {/* ── Voucher Modal ─────────────────────────────────────────────────── */}
+      {/* ── Voucher Modal (Espelho 100% Fiel do E-mail de Confirmação) ───────── */}
       {voucherTarget && (
-        <ModalOverlay onClose={() => setVoucherTarget(null)}>
-          <div className="p-6 bg-white rounded-2xl" id="print-area">
-            <div className="flex items-center justify-between border-b pb-4 mb-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/75 backdrop-blur-sm"
+          onClick={() => setVoucherTarget(null)}
+        >
+          <div
+            className="relative bg-gray-900 border border-gray-700 rounded-2xl shadow-2xl w-full max-w-2xl max-h-[92vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 bg-gray-950 border-b border-gray-800 flex items-center justify-between gap-3">
               <div>
-                <h3 className="text-gray-900 font-black text-2xl uppercase italic text-[#008d36]">Europcar</h3>
-                <p className="text-gray-500 text-sm font-bold">Comprovante de Reserva</p>
+                <h3 className="text-white font-bold text-sm sm:text-base flex items-center gap-2">
+                  <span>📄</span> Comprovante Oficial da Reserva Nº {voucherTarget.resNumber}
+                </h3>
+                <p className="text-gray-400 text-xs">
+                  Espelho completo com todas as proteções, franquias, extras e resumo financeiro do seu e-mail.
+                </p>
               </div>
-              <div className="text-right">
-                <p className="text-xs text-gray-500 uppercase font-bold">Reserva</p>
-                <p className="font-mono text-xl text-gray-900 font-black">{voucherTarget.resNumber}</p>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={handlePrintVoucher}
+                  className="bg-[#008d36] hover:bg-[#007a2d] text-white font-bold px-3.5 py-2 rounded-xl transition-colors text-xs flex items-center gap-1.5"
+                >
+                  🖨️ Imprimir / Salvar PDF
+                </button>
+                <button
+                  onClick={() => setVoucherTarget(null)}
+                  className="bg-gray-800 hover:bg-gray-700 text-gray-300 font-bold px-3 py-2 rounded-xl transition-colors text-xs"
+                >
+                  ✕ Fechar
+                </button>
               </div>
             </div>
 
-            <div className="space-y-4">
-              <div className="bg-gray-50 p-4 rounded-xl border border-gray-100">
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <p className="text-[10px] uppercase font-bold text-gray-400">Retirada</p>
-                    <p className="text-sm font-bold text-gray-900">{formatDate(voucherTarget.pickupDate)}</p>
-                    <p className="text-xs text-gray-600 truncate">{voucherTarget.pickupStation || 'Europcar Station'}</p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] uppercase font-bold text-gray-400">Devolução</p>
-                    <p className="text-sm font-bold text-gray-900">{formatDate(voucherTarget.returnDate)}</p>
-                    <p className="text-xs text-gray-600 truncate">{voucherTarget.returnStation || voucherTarget.pickupStation || 'Europcar Station'}</p>
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <p className="text-[10px] uppercase font-bold text-gray-400">Veículo Selecionado</p>
-                <p className="text-sm font-bold text-gray-900">{voucherTarget.car || 'Veículo Standard'}</p>
-              </div>
-
-              <div>
-                <p className="text-[10px] uppercase font-bold text-gray-400">Pagamento</p>
-                <div className="flex justify-between items-end">
-                  <p className="text-sm font-bold text-gray-900">
-                    {voucherTarget.paymentMethod === 'PIX' ? 'PIX' : 
-                     voucherTarget.paymentMethod === 'CREDIT' ? 'Cartão de Crédito' : 
-                     voucherTarget.paymentMethod === 'VOUCHER' ? 'Voucher ETO' : 
-                     'No Balcão'}
+            <div className="flex-1 overflow-auto bg-[#eef1ed] p-2 sm:p-4" id="print-area">
+              {voucherLoading ? (
+                <div className="bg-white rounded-xl p-12 flex flex-col items-center justify-center gap-3 min-h-[420px]">
+                  <div className="w-9 h-9 border-3 border-[#008d36] border-t-transparent rounded-full animate-spin" />
+                  <p className="text-gray-600 text-sm font-medium">
+                    Carregando espelho completo da reserva {voucherTarget.resNumber}...
                   </p>
-                  <p className="text-lg font-black text-[#008d36]">{formatCurrency(voucherTarget.total)}</p>
                 </div>
-              </div>
-
-              <div className="bg-green-50 text-green-800 p-3 rounded-lg text-xs font-medium border border-green-200 text-center">
-                Apresente este comprovante no balcão da Europcar junto com seu documento e CNH.
-              </div>
-            </div>
-
-            <div className="flex gap-3 mt-6 print:hidden">
-              <button onClick={() => setVoucherTarget(null)} className="flex-1 bg-gray-100 hover:bg-gray-200 text-gray-600 font-bold py-2.5 rounded-xl transition-colors text-sm">
-                Fechar
-              </button>
-              <button
-                onClick={() => {
-                  const printContent = document.getElementById('print-area')?.innerHTML;
-                  if (!printContent) return;
-                  const originalContent = document.body.innerHTML;
-                  document.body.innerHTML = printContent;
-                  window.print();
-                  document.body.innerHTML = originalContent;
-                  window.location.reload();
-                }}
-                className="flex-1 bg-[#008d36] hover:bg-[#007a2d] text-white font-bold py-2.5 rounded-xl transition-colors text-sm flex items-center justify-center gap-2"
-              >
-                🖨️ Imprimir PDF
-              </button>
+              ) : voucherMirrorHtml ? (
+                <iframe
+                  title={`Espelho da Reserva ${voucherTarget.resNumber}`}
+                  srcDoc={voucherMirrorHtml}
+                  className="w-full min-h-[680px] bg-white rounded-xl border border-gray-200 shadow"
+                  sandbox="allow-same-origin"
+                />
+              ) : (
+                <div className="bg-white rounded-xl p-6 space-y-4 text-gray-900">
+                  <div className="flex items-center justify-between border-b pb-4">
+                    <div>
+                      <h3 className="font-black text-2xl uppercase italic text-[#008d36]">Europcar</h3>
+                      <p className="text-gray-500 text-sm font-bold">Comprovante de Reserva</p>
+                    </div>
+                    <div className="text-right">
+                      <p className="text-xs text-gray-500 uppercase font-bold">Número da Reserva</p>
+                      <p className="font-mono text-xl text-[#008d36] font-black">{voucherTarget.resNumber}</p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-gray-50 p-4 rounded-xl border border-gray-200">
+                    <div>
+                      <p className="text-[11px] uppercase font-bold text-[#008d36]">Retirada</p>
+                      <p className="text-sm font-bold">{formatDate(voucherTarget.pickupDate)} {formatTime(voucherTarget.pickupTime)}</p>
+                      <p className="text-xs font-semibold text-gray-700">{voucherTarget.pickupStationName || voucherTarget.pickupStation}</p>
+                      {voucherTarget.pickupStationAddress && (
+                        <p className="text-xs text-gray-500 mt-0.5">📍 {voucherTarget.pickupStationAddress}</p>
+                      )}
+                    </div>
+                    <div>
+                      <p className="text-[11px] uppercase font-bold text-[#008d36]">Devolução</p>
+                      <p className="text-sm font-bold">{formatDate(voucherTarget.returnDate)} {formatTime(voucherTarget.returnTime)}</p>
+                      <p className="text-xs font-semibold text-gray-700">{voucherTarget.returnStationName || voucherTarget.returnStation || voucherTarget.pickupStation}</p>
+                      {voucherTarget.returnStationAddress && (
+                        <p className="text-xs text-gray-500 mt-0.5">📍 {voucherTarget.returnStationAddress}</p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="border-t pt-3">
+                    <p className="text-[11px] uppercase font-bold text-gray-400">Modelo / Exemplo</p>
+                    <p className="text-sm font-bold">{voucherTarget.car || 'Veículo Europcar'} {voucherTarget.acrissCode ? `(${voucherTarget.acrissCode})` : ''}</p>
+                    {voucherTarget.carSpecs && <p className="text-xs text-gray-600 mt-0.5">{voucherTarget.carSpecs}</p>}
+                    {voucherTarget.mileage && <p className="text-xs text-gray-600 mt-0.5">Quilometragem: {voucherTarget.mileage}</p>}
+                  </div>
+                  {voucherTarget.cashSummaryHtml && (
+                    <div
+                      className="pt-2"
+                      dangerouslySetInnerHTML={{ __html: voucherTarget.cashSummaryHtml }}
+                    />
+                  )}
+                </div>
+              )}
             </div>
           </div>
-        </ModalOverlay>
+        </div>
+      )}
+
+      {/* ── Extras Modal (Incluir itens pagos no balcão após emissão) ── */}
+      {extrasTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm"
+          onClick={() => setExtrasTarget(null)}
+        >
+          <div
+            className="relative bg-gray-900 border border-emerald-700/40 rounded-2xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 bg-gray-950 border-b border-gray-800 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-white font-bold text-base sm:text-lg flex items-center gap-2">
+                  <span>🍼</span> Incluir Extras na Reserva (Pagamento no Balcão)
+                </h3>
+                <p className="text-gray-400 text-xs mt-0.5">
+                  Reserva <span className="font-mono text-emerald-400 font-bold">#{extrasTarget.resNumber}</span>
+                  {extrasTarget.car ? ` · ${extrasTarget.car}` : ''}
+                </p>
+              </div>
+              <button
+                onClick={() => setExtrasTarget(null)}
+                className="bg-gray-800 hover:bg-gray-700 text-gray-300 font-bold px-3 py-1.5 rounded-xl text-xs"
+              >
+                ✕ Fechar
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4">
+              <div className="bg-emerald-950/50 border border-emerald-700/40 rounded-xl p-3.5 text-xs text-emerald-200 leading-relaxed">
+                <strong>💡 Como funciona:</strong> os itens adicionados aqui (ex.: cadeirinha de bebê, bebê conforto, booster, GPS ou condutor adicional) são incluídos diretamente na sua reserva e <strong>pagos somente no balcão da loja na retirada</strong>. O valor já pago on-line não é alterado nem cancelado.
+              </div>
+
+              {extrasLoading ? (
+                <div className="py-10 flex flex-col items-center justify-center gap-3 text-gray-400 text-sm">
+                  <div className="w-7 h-7 border-2 border-[#008d36] border-t-transparent rounded-full animate-spin" />
+                  Consultando extras disponíveis na estação Europcar...
+                </div>
+              ) : extrasError ? (
+                <div className="bg-red-900/20 border border-red-700/40 rounded-xl p-4 text-red-300 text-sm">
+                  {extrasError}
+                </div>
+              ) : extrasData ? (
+                <>
+                  {!extrasData.isModifiable && (
+                    <div className="bg-amber-900/30 border border-amber-600/40 rounded-xl p-3.5 text-xs text-amber-200">
+                      ⚠️ {extrasData.reason || 'Esta reserva não aceita alterações on-line.'}
+                    </div>
+                  )}
+
+                  {(extrasData.availableEquipment || []).length === 0 ? (
+                    <div className="bg-gray-800/60 border border-gray-700 rounded-xl p-5 text-center text-sm text-gray-300">
+                      Nenhum equipamento extra opcional retornado pela estação para esta categoria/período. Entre em contato com nossa central caso precise solicitar algum item especial.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {(extrasData.availableEquipment || []).map((item: any) => {
+                        const cur = item.currentQty || 0;
+                        const qty = selectedExtraQty[item.code] ?? cur;
+                        const addedDelta = Math.max(0, qty - cur);
+                        return (
+                          <div
+                            key={item.code}
+                            className={`rounded-xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                              qty > cur
+                                ? 'bg-emerald-950/40 border-emerald-500/50'
+                                : cur > 0
+                                  ? 'bg-gray-800/80 border-gray-600/60'
+                                  : 'bg-gray-800/40 border-gray-700/60'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-lg leading-none">{item.icon || '📦'}</span>
+                                <span className="text-sm font-bold text-white">{item.name}</span>
+                                <span className="text-[10px] font-mono bg-gray-900 text-gray-400 px-1.5 py-0.5 rounded border border-gray-700">
+                                  {item.code}
+                                </span>
+                                {cur > 0 && (
+                                  <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full">
+                                    Já incluído ({cur}x)
+                                  </span>
+                                )}
+                                {item.onRequest && (
+                                  <span className="text-[10px] font-bold bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded-full">
+                                    Sob consulta
+                                  </span>
+                                )}
+                              </div>
+                              {item.description && (
+                                <p className="text-xs text-gray-400 mt-1">{item.description}</p>
+                              )}
+                              <div className="text-xs text-emerald-300 font-semibold mt-1">
+                                {item.totalLocal > 0
+                                  ? `Balcão: ${item.currency} ${Number(item.totalLocal).toFixed(2).replace('.', ',')}`
+                                  : item.priceLocal > 0
+                                    ? `Balcão: ${item.currency} ${Number(item.priceLocal).toFixed(2).replace('.', ',')}${item.per === 'R' ? '/locação' : '/dia'}`
+                                    : 'Valor informado no balcão'}
+                                {item.totalBRL > 0 && item.currency !== 'BRL' && (
+                                  <span className="text-gray-400 font-normal ml-1.5">
+                                    (~R$ {Number(item.totalBRL).toFixed(2).replace('.', ',')}{addedDelta > 1 ? ` / un.` : ''})
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                              <button
+                                type="button"
+                                disabled={!extrasData.isModifiable || qty <= cur || savingExtras}
+                                onClick={() =>
+                                  setSelectedExtraQty((p) => ({ ...p, [item.code]: Math.max(cur, (p[item.code] ?? cur) - 1) }))
+                                }
+                                className="w-8 h-8 rounded-lg bg-gray-800 hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center justify-center border border-gray-600"
+                              >
+                                −
+                              </button>
+                              <span className="w-7 text-center font-mono font-bold text-white text-sm">{qty}</span>
+                              <button
+                                type="button"
+                                disabled={!extrasData.isModifiable || qty >= (item.maxQty || 3) || savingExtras}
+                                onClick={() =>
+                                  setSelectedExtraQty((p) => ({ ...p, [item.code]: Math.min(item.maxQty || 3, (p[item.code] ?? cur) + 1) }))
+                                }
+                                className="w-8 h-8 rounded-lg bg-[#008d36] hover:bg-[#007530] disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center justify-center"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              ) : null}
+
+              {extrasMsg && (
+                <div className={`rounded-xl p-3.5 text-sm font-medium ${extrasMsg.startsWith('✅') ? 'bg-emerald-950/60 border border-emerald-600/40 text-emerald-300' : 'bg-red-950/60 border border-red-600/40 text-red-300'}`}>
+                  {extrasMsg}
+                </div>
+              )}
+            </div>
+
+            {(() => {
+              const addedItems = (extrasData?.availableEquipment || []).filter(
+                (it: any) => (selectedExtraQty[it.code] ?? it.currentQty ?? 0) > (it.currentQty || 0)
+              );
+              const addedEstLocal = addedItems.reduce(
+                (acc: number, it: any) => acc + ((it.totalLocal || it.priceLocal || 0) * ((selectedExtraQty[it.code] || 0) - (it.currentQty || 0))),
+                0
+              );
+              return (
+                <div className="px-6 py-4 bg-gray-950 border-t border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs text-gray-400">
+                    {addedItems.length > 0 ? (
+                      <>
+                        <span className="text-emerald-300 font-bold">{addedItems.length} tipo(s) de extra(s) adicionado(s)</span>
+                        {addedEstLocal > 0 && extrasData?.currency && (
+                          <span className="ml-1.5 text-gray-300">
+                            (estimado no balcão: +{extrasData.currency} {addedEstLocal.toFixed(2).replace('.', ',')})
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      'Selecione os itens acima com o botão "+" para incluir.'
+                    )}
+                  </div>
+                  <div className="flex gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setExtrasTarget(null)}
+                      className="px-4 py-2 bg-gray-800 hover:bg-gray-700 text-gray-300 font-medium rounded-xl text-sm"
+                    >
+                      Fechar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!extrasData?.isModifiable || addedItems.length === 0 || savingExtras}
+                      onClick={handleSaveExtras}
+                      className="px-5 py-2 bg-[#008d36] hover:bg-[#007530] disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold rounded-xl text-sm flex items-center gap-2"
+                    >
+                      {savingExtras ? (
+                        <><span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> Salvando no XRS...</>
+                      ) : (
+                        'Confirmar Inclusão na Reserva'
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        </div>
       )}
 
       {/* ── Confirm Modify Popup ──────────────────────────────────────────── */}
@@ -914,27 +1290,51 @@ export default function MeuPerfil() {
                               <StatusBadge status={r.status} isReturned={rentalState.isReturned} />
                             </div>
 
-                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
                               <div>
-                                <p className="text-gray-500 text-xs mb-0.5">Data da Reserva</p>
-                                <p className="text-gray-200 font-medium">{formatIsoDate(r.createdAt)}</p>
-                              </div>
-                              <div>
-                                <p className="text-gray-500 text-xs mb-0.5">Retirada (Data e Hora)</p>
-                                <p className="text-gray-200 font-medium">{r.pickupDate ? formatDate(r.pickupDate) : '—'} {r.pickupTime ? formatTime(r.pickupTime) : ''}</p>
-                              </div>
-                              <div>
-                                <p className="text-gray-500 text-xs mb-0.5">Trecho</p>
-                                <p className="text-gray-200 font-medium truncate" title={`${r.pickupStation || '—'} → ${r.returnStation || '—'}`}>
-                                  {r.pickupStation || '—'} → {r.returnStation || '—'}
+                                <p className="text-gray-500 text-xs mb-0.5">Veículo (Modelo / ACRISS)</p>
+                                <p className="text-white font-bold truncate" title={r.car || '—'}>
+                                  {r.car || '—'}
+                                </p>
+                                <p className="text-gray-400 text-xs">
+                                  {r.acrissCode ? `Categoria ${r.acrissCode}` : ''}
+                                  {r.mileage ? ` • Km: ${r.mileage}` : ''}
                                 </p>
                               </div>
-                              {r.total != null && (
-                                <div>
-                                  <p className="text-gray-500 text-xs mb-0.5">Total</p>
-                                  <p className="text-emerald-400 font-bold">{formatCurrency(r.total)}</p>
-                                </div>
-                              )}
+                              <div>
+                                <p className="text-gray-500 text-xs mb-0.5">Retirada</p>
+                                <p className="text-gray-200 font-medium">
+                                  {r.pickupDate ? formatDate(r.pickupDate) : '—'} {r.pickupTime ? formatTime(r.pickupTime) : ''}
+                                </p>
+                                <p className="text-gray-400 text-xs truncate" title={r.pickupStationName || r.pickupStation || ''}>
+                                  {r.pickupStationName || r.pickupStation || '—'}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-gray-500 text-xs mb-0.5">Devolução</p>
+                                <p className="text-gray-200 font-medium">
+                                  {r.returnDate ? formatDate(r.returnDate) : '—'} {r.returnTime ? formatTime(r.returnTime) : ''}
+                                </p>
+                                <p className="text-gray-400 text-xs truncate" title={r.returnStationName || r.returnStation || ''}>
+                                  {r.returnStationName || r.returnStation || r.pickupStationName || r.pickupStation || '—'}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-gray-500 text-xs mb-0.5">Resumo Financeiro</p>
+                                <p className="text-emerald-400 font-bold">
+                                  {r.valorTotalFormatted || (r.total != null ? formatCurrency(r.total) : '—')}
+                                </p>
+                                {r.valorPagoOnline && !/^R\$\s*0,00/.test(r.valorPagoOnline) && (
+                                  <p className="text-[11px] text-gray-400 truncate">
+                                    On-line: {r.valorPagoOnline}
+                                  </p>
+                                )}
+                                {r.valorBalcao && !/^Nada a pagar/i.test(r.valorBalcao) && (
+                                  <p className="text-[11px] text-amber-300/90 truncate">
+                                    Balcão: {r.valorBalcao}
+                                  </p>
+                                )}
+                              </div>
                             </div>
 
                             {/* Aviso ao cliente se o veículo já foi retirado ou entregue */}
@@ -949,34 +1349,56 @@ export default function MeuPerfil() {
                             )}
                           </div>
 
-                          {!isCancelled && r.resNumber && (
+                          {r.resNumber && (
                             <div className="flex flex-col gap-2 shrink-0">
                               <button
-                                onClick={() => { setResendTarget(r); setResendDone(false); setResendError(''); }}
-                                className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-400 text-xs font-bold rounded-lg transition-all"
+                                onClick={() => openVoucherMirror(r)}
+                                className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-xs font-bold rounded-lg transition-all"
                               >
-                                ✉️ Reenviar E-mail
+                                📄 Ver Comprovante
                               </button>
 
-                              {!rentalState.isPickedUpOrReturned ? (
+                              {!isCancelled && (
                                 <>
                                   <button
-                                    onClick={() => setConfirmModifyTarget(r)}
-                                    className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 text-blue-400 text-xs font-bold rounded-lg transition-all"
+                                    onClick={() => { setResendTarget(r); setResendDone(false); setResendError(''); }}
+                                    className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-400 text-xs font-bold rounded-lg transition-all"
                                   >
-                                    ✏️ Modificar
+                                    ✉️ Reenviar E-mail
                                   </button>
-                                  <button
-                                    onClick={() => { setCancelTarget(r); setCancelMsg(''); }}
-                                    className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-400 text-xs font-bold rounded-lg transition-all"
-                                  >
-                                    ❌ Cancelar
-                                  </button>
+
+                                  {!rentalState.isPickedUpOrReturned ? (
+                                    <>
+                                      <button
+                                        onClick={() => openExtrasModal({
+                                          resNumber: r.resNumber!,
+                                          email: r.email || session?.user?.email || undefined,
+                                          car: r.car,
+                                          pickupStation: r.pickupStation,
+                                        })}
+                                        className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-xs font-bold rounded-lg transition-all"
+                                      >
+                                        🍼 Incluir Extras (Balcão)
+                                      </button>
+                                      <button
+                                        onClick={() => setConfirmModifyTarget(r)}
+                                        className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-500/30 text-blue-400 text-xs font-bold rounded-lg transition-all"
+                                      >
+                                        ✏️ Modificar
+                                      </button>
+                                      <button
+                                        onClick={() => { setCancelTarget(r); setCancelMsg(''); }}
+                                        className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-400 text-xs font-bold rounded-lg transition-all"
+                                      >
+                                        ❌ Cancelar
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <span className="text-[11px] text-gray-500 italic text-center px-1 py-1">
+                                      Não modificável
+                                    </span>
+                                  )}
                                 </>
-                              ) : (
-                                <span className="text-[11px] text-gray-500 italic text-center px-1 py-1">
-                                  Não modificável
-                                </span>
                               )}
                             </div>
                           )}
@@ -1109,20 +1531,52 @@ export default function MeuPerfil() {
                       ))}
                     </div>
                   )}
-                  {searchResult.statusCode === 'CO' ? (
-                    <div className="mt-3 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-xs text-amber-200">
-                      <p className="font-bold text-amber-200">ℹ️ Veículo já retirado</p>
-                      <p className="text-amber-300/80 mt-1">Esta locação já foi iniciada ou concluída. Cancelamentos e alterações online não são permitidos após a retirada.</p>
-                    </div>
-                  ) : !searchResult.cancelled && (
+                  <div className="flex flex-col sm:flex-row gap-2.5 pt-2">
                     <button
-                      id="searchResultCancel"
-                      onClick={() => { setCancelMsg(''); setCancelTarget({ resNumber: searchResult.resNumber } as Reserva); }}
-                      className="w-full mt-2 bg-red-600/90 hover:bg-red-500 text-white font-bold py-2.5 rounded-xl text-sm transition-colors"
+                      type="button"
+                      onClick={() =>
+                        openVoucherMirror(
+                          {
+                            id: searchResult.resNumber,
+                            resNumber: searchResult.resNumber,
+                            status: searchResult.statusCode || 'CONFIRMED_PREPAID',
+                            createdAt: new Date().toISOString(),
+                            email: searchEmail.trim() || session?.user?.email || '',
+                          },
+                          searchEmail.trim() || session?.user?.email || '',
+                        )
+                      }
+                      className="flex-1 bg-[#008d36] hover:bg-[#007a2d] text-white font-bold py-2.5 rounded-xl text-sm transition-colors flex items-center justify-center gap-2"
                     >
-                      Cancelar esta reserva
+                      📄 Ver Comprovante Completo (Espelho do E-mail)
                     </button>
-                  )}
+                    {searchResult.statusCode === 'CO' ? (
+                      <div className="flex-1 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-xs text-amber-200">
+                        <p className="font-bold text-amber-200">ℹ️ Veículo já retirado</p>
+                        <p className="text-amber-300/80 mt-1">Esta locação já foi iniciada ou concluída.</p>
+                      </div>
+                    ) : !searchResult.cancelled && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openExtrasModal({
+                            resNumber: searchResult.resNumber,
+                            email: searchEmail.trim() || session?.user?.email || undefined,
+                          })}
+                          className="flex-1 bg-amber-600/90 hover:bg-amber-500 text-white font-bold py-2.5 px-3 rounded-xl text-sm transition-colors"
+                        >
+                          🍼 Incluir Extras (Balcão)
+                        </button>
+                        <button
+                          id="searchResultCancel"
+                          onClick={() => { setCancelMsg(''); setCancelTarget({ resNumber: searchResult.resNumber } as Reserva); }}
+                          className="flex-1 bg-red-600/90 hover:bg-red-500 text-white font-bold py-2.5 rounded-xl text-sm transition-colors"
+                        >
+                          Cancelar esta reserva
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

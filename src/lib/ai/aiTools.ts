@@ -6,6 +6,7 @@ import { cancelXRSReservation, voidCieloPaymentForLocalReservation } from '@/lib
 import { sendTransactionalEmail } from '@/lib/emailService';
 import { sendBookingConfirmation } from '@/lib/email/sendBookingConfirmation';
 import { buildEmailCurrencyVars } from '@/lib/receiptLocales';
+import { ensureCouponColumns, insertCouponLegacy } from '@/lib/coupon/ensureCouponColumns';
 
 export interface AIToolDefinition {
   name: string;
@@ -549,49 +550,115 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
       const range = getDateRange(args.dataInicial, args.dataFinal);
       if (!range) throw new Error('dataInicial é obrigatória (YYYY-MM-DD ou DD/MM/YYYY).');
 
-      const where: any = { createdAt: range };
       const statusFilter = String(args.status || 'ALL').trim().toUpperCase();
-      if (statusFilter && statusFilter !== 'ALL') {
-        where.status = { contains: statusFilter, mode: 'insensitive' };
+      const methodFilter = String(args.paymentMethod || 'ALL').toUpperCase();
+      const limit = Math.min(500, Math.max(1, Number(args.limit) || 100));
+
+      interface ListedResRow {
+        resNumber: string | null;
+        merchantOrderId: string;
+        status: string;
+        operationalStatus: string | null;
+        amountInCents: number | null;
+        createdAt: Date;
+        paymentMethod: string | null;
+        pickupStation: string | null;
+        pickupDate: string | null;
+        pickupTime: string | null;
       }
 
-      const reservations = await prisma.localReservation.findMany({
-        where,
-        orderBy: { createdAt: 'asc' },
-        select: {
-          resNumber: true,
-          merchantOrderId: true,
-          status: true,
-          operationalStatus: true,
-          amountInCents: true,
-          customerData: true,
-          createdAt: true
+      let rawRows: ListedResRow[];
+      try {
+        const statusPattern = statusFilter && statusFilter !== 'ALL' ? `%${statusFilter}%` : null;
+        rawRows = statusPattern
+          ? await prisma.$queryRaw<ListedResRow[]>`
+              SELECT
+                "resNumber",
+                "merchantOrderId",
+                "status",
+                "operationalStatus",
+                "amountInCents",
+                "createdAt",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)->>'paymentMethod' ELSE NULL END AS "paymentMethod",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)#>>'{booking,pickupStation}' ELSE NULL END AS "pickupStation",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)#>>'{booking,pickupDate}' ELSE NULL END AS "pickupDate",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)#>>'{booking,pickupTime}' ELSE NULL END AS "pickupTime"
+              FROM "LocalReservation"
+              WHERE "createdAt" >= ${range.gte} AND "createdAt" < ${range.lt}
+                AND "status" ILIKE ${statusPattern}
+              ORDER BY "createdAt" ASC
+              LIMIT 2000
+            `
+          : await prisma.$queryRaw<ListedResRow[]>`
+              SELECT
+                "resNumber",
+                "merchantOrderId",
+                "status",
+                "operationalStatus",
+                "amountInCents",
+                "createdAt",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)->>'paymentMethod' ELSE NULL END AS "paymentMethod",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)#>>'{booking,pickupStation}' ELSE NULL END AS "pickupStation",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)#>>'{booking,pickupDate}' ELSE NULL END AS "pickupDate",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)#>>'{booking,pickupTime}' ELSE NULL END AS "pickupTime"
+              FROM "LocalReservation"
+              WHERE "createdAt" >= ${range.gte} AND "createdAt" < ${range.lt}
+              ORDER BY "createdAt" ASC
+              LIMIT 2000
+            `;
+      } catch {
+        const where: any = { createdAt: range };
+        if (statusFilter && statusFilter !== 'ALL') {
+          where.status = { contains: statusFilter, mode: 'insensitive' };
         }
-      });
-
-      const methodFilter = String(args.paymentMethod || 'ALL').toUpperCase();
-      const limit = Math.min(500, Math.max(1, Number(args.limit) || 200));
-
-      const rows = reservations
-        .map(res => {
+        const reservations = await prisma.localReservation.findMany({
+          where,
+          orderBy: { createdAt: 'desc' },
+          take: 500,
+          select: {
+            resNumber: true,
+            merchantOrderId: true,
+            status: true,
+            operationalStatus: true,
+            amountInCents: true,
+            customerData: true,
+            createdAt: true,
+          },
+        });
+        rawRows = reservations.reverse().map((res) => {
           const cd: any = typeof res.customerData === 'string'
             ? JSON.parse(res.customerData)
             : res.customerData || {};
           const booking = cd.booking || {};
           return {
-            numeroReserva: res.resNumber || 'Pendente XRS',
-            orderId: res.merchantOrderId,
-            criadoEm: formatDateTimeBR(res.createdAt),
-            estacaoRetirada: booking.pickupStation || '-',
-            dataCheckout: booking.pickupDate || '-',
-            horaCheckout: booking.pickupTime || '-',
-            formaPagamento: String(cd.paymentMethod || 'UNKNOWN').toUpperCase(),
+            resNumber: res.resNumber,
+            merchantOrderId: res.merchantOrderId,
             status: res.status,
-            statusOperacional: res.operationalStatus,
-            valorBRL: Number(((res.amountInCents || 0) / 100).toFixed(2))
+            operationalStatus: res.operationalStatus,
+            amountInCents: res.amountInCents,
+            createdAt: res.createdAt,
+            paymentMethod: cd.paymentMethod || null,
+            pickupStation: booking.pickupStation || null,
+            pickupDate: booking.pickupDate || null,
+            pickupTime: booking.pickupTime || null,
           };
-        })
-        .filter(r => methodFilter === 'ALL' || r.formaPagamento.includes(methodFilter));
+        });
+      }
+
+      const rows = rawRows
+        .map((res) => ({
+          numeroReserva: res.resNumber || 'Pendente XRS',
+          orderId: res.merchantOrderId,
+          criadoEm: formatDateTimeBR(new Date(res.createdAt)),
+          estacaoRetirada: res.pickupStation || '-',
+          dataCheckout: res.pickupDate || '-',
+          horaCheckout: res.pickupTime || '-',
+          formaPagamento: String(res.paymentMethod || 'UNKNOWN').toUpperCase(),
+          status: res.status,
+          statusOperacional: res.operationalStatus,
+          valorBRL: Number(((res.amountInCents || 0) / 100).toFixed(2)),
+        }))
+        .filter((r) => methodFilter === 'ALL' || r.formaPagamento.includes(methodFilter));
 
       const valorTotalBRL = rows.reduce((acc, r) => acc + r.valorBRL, 0);
 
@@ -818,7 +885,8 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
         VALOR_BRL: _currVars.VALOR_BRL,
         MOEDA: _currVars.MOEDA,
         FORMA_PAGAMENTO: cd.paymentMethod || 'CREDIT',
-        CARRO: car.carCategoryName || car.carCategorySample || car.name || 'Veículo Europcar',
+        CARRO: car.carCategorySample || booking.selectedCarName || car.carCategoryName || car.name || 'Veículo Europcar',
+        MODELO_CARRO: car.carCategorySample || booking.selectedCarName || car.carCategoryName || car.name || 'Veículo Europcar',
         CATEGORIA_CARRO: car.carCategoryCode || car.acrissCode || '',
         DATA_RETIRADA: booking.pickupDate || '',
         HORARIO_RETIRADA: booking.pickupTime || '',
@@ -837,7 +905,7 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
           toEmail: targetEmail,
           customerName: `${cd.nome || ''} ${cd.sobrenome || ''}`.trim() || 'Cliente',
           resNumber: localRes.resNumber || resNumber,
-          carName: car.carCategoryName || car.carCategorySample || 'Veículo Europcar',
+          carName: car.carCategorySample || booking.selectedCarName || car.carCategoryName || 'Veículo Europcar',
           pickupStation: booking.pickupStation || '',
           returnStation: booking.returnStation || booking.pickupStation || '',
           pickupDate: booking.pickupDate || '',
@@ -860,26 +928,78 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
     case 'relatorio_vendas': {
       const customRange = getDateRange(args.dataInicial, args.dataFinal);
       const since = customRange ? undefined : getPeriodDate(args.period || '30d');
-      const where: any = {};
-      if (customRange) where.createdAt = customRange;
-      else if (since) where.createdAt = { gte: since };
+      const gteDate = customRange ? customRange.gte : (since ?? new Date(0));
+      const ltDate = customRange ? customRange.lt : new Date(Date.now() + 1);
+      const statusArg = args.status && args.status !== 'ALL' ? String(args.status) : null;
 
-      if (args.status && args.status !== 'ALL') {
-        where.status = args.status;
+      interface SalesRow {
+        status: string;
+        operationalStatus: string | null;
+        amountInCents: number | null;
+        paymentMethod: string | null;
+        pickupStation: string | null;
       }
 
-      const allReservations = await prisma.localReservation.findMany({
-        where,
-        select: {
-          id: true,
-          resNumber: true,
-          status: true,
-          operationalStatus: true,
-          amountInCents: true,
-          customerData: true,
-          createdAt: true
-        }
-      });
+      let allReservations: SalesRow[];
+      let capped = false;
+      try {
+        allReservations = statusArg
+          ? await prisma.$queryRaw<SalesRow[]>`
+              SELECT
+                "status",
+                "operationalStatus",
+                "amountInCents",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)->>'paymentMethod' ELSE NULL END AS "paymentMethod",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)#>>'{booking,pickupStation}' ELSE NULL END AS "pickupStation"
+              FROM "LocalReservation"
+              WHERE "createdAt" >= ${gteDate} AND "createdAt" < ${ltDate}
+                AND "status" = ${statusArg}
+              ORDER BY "createdAt" DESC
+              LIMIT 5000
+            `
+          : await prisma.$queryRaw<SalesRow[]>`
+              SELECT
+                "status",
+                "operationalStatus",
+                "amountInCents",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)->>'paymentMethod' ELSE NULL END AS "paymentMethod",
+                CASE WHEN jsonb_typeof("customerData"::jsonb) = 'object' THEN ("customerData"::jsonb)#>>'{booking,pickupStation}' ELSE NULL END AS "pickupStation"
+              FROM "LocalReservation"
+              WHERE "createdAt" >= ${gteDate} AND "createdAt" < ${ltDate}
+              ORDER BY "createdAt" DESC
+              LIMIT 5000
+            `;
+        if (allReservations.length === 5000) capped = true;
+      } catch {
+        const where: any = {};
+        if (customRange) where.createdAt = customRange;
+        else if (since) where.createdAt = { gte: since };
+        if (statusArg) where.status = statusArg;
+        const fallback = await prisma.localReservation.findMany({
+          where,
+          orderBy: { createdAt: 'desc' },
+          take: 2000,
+          select: {
+            status: true,
+            operationalStatus: true,
+            amountInCents: true,
+            customerData: true,
+          },
+        });
+        if (fallback.length === 2000) capped = true;
+        allReservations = fallback.map((res) => {
+          const cd: any = typeof res.customerData === 'string'
+            ? JSON.parse(res.customerData)
+            : res.customerData || {};
+          return {
+            status: res.status,
+            operationalStatus: res.operationalStatus,
+            amountInCents: res.amountInCents,
+            paymentMethod: cd.paymentMethod || null,
+            pickupStation: cd.booking?.pickupStation || null,
+          };
+        });
+      }
 
       const totalCount = allReservations.length;
       let totalAmountBRL = 0;
@@ -911,10 +1031,7 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
           if (isOnReq) onRequestCount++;
         }
 
-        const cd: any = typeof res.customerData === 'string'
-          ? JSON.parse(res.customerData)
-          : res.customerData || {};
-        const method = (cd.paymentMethod || 'OUTROS').toUpperCase();
+        const method = String(res.paymentMethod || 'OUTROS').toUpperCase();
 
         if (method.includes('PIX')) {
           methodsMap.PIX.count++;
@@ -933,7 +1050,7 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
           if (!isCancelled) methodsMap.OUTROS.amountBRL += amt;
         }
 
-        const st = cd.booking?.pickupStation || 'Outra';
+        const st = res.pickupStation || 'Outra';
         stationMap.set(st, (stationMap.get(st) || 0) + 1);
       }
 
@@ -949,6 +1066,7 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
         periodo: customRange
           ? `${args.dataInicial} a ${args.dataFinal || args.dataInicial}`
           : (args.period || '30d'),
+        ...(capped ? { aviso: 'Relatório limitado às 5.000 reservas mais recentes do período. Use dataInicial/dataFinal para períodos menores.' } : {}),
         totalReservasCriadas: totalCount,
         faturamentoLiquidoBRL: Number(totalAmountBRL.toFixed(2)),
         ticketMedioBRL: Number(avgTicket.toFixed(2)),
@@ -1164,27 +1282,91 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
     }
 
     case 'verificar_alertas_seguranca': {
-      const hours = Math.max(1, args.hours || 48);
+      const hours = Math.min(168, Math.max(1, Number(args.hours) || 48));
       const since = new Date(Date.now() - hours * 60 * 60 * 1000);
 
-      const events = await prisma.transactionRejectionLog.findMany({
-        where: {
-          createdAt: { gte: since },
-          returnCodeNormalized: { in: ['GT', 'GK', 'GF', 'GD', 'GA', 'FG'] }
-        },
-        select: {
-          returnCodeNormalized: true,
-          amount: true,
-          createdAt: true
-        }
-      });
+      const CREDENTIAL_AND_3DS_CODES = ['83', '132', '401', 'HTTP_401', 'MPI900', 'BP901', '10001', 'GET_TOKEN_HTTP_ERROR', 'NO_ACCESS_TOKEN'];
+      const MONITORED_CODES = ['GT', 'GK', 'GF', 'GD', 'GA', 'FG', ...CREDENTIAL_AND_3DS_CODES];
 
-      const gtCount = events.filter(e => e.returnCodeNormalized === 'GT').length;
-      const gkCount = events.filter(e => e.returnCodeNormalized === 'GK').length;
-      const gfCount = events.filter(e => e.returnCodeNormalized === 'GF').length;
-      const gdCount = events.filter(e => e.returnCodeNormalized === 'GD').length;
-      const gaCount = events.filter(e => e.returnCodeNormalized === 'GA').length;
-      const fgCount = events.filter(e => e.returnCodeNormalized === 'FG').length;
+      const [events, unknownEventsCount, suspiciousLogsCount, recentReservationsDesc] = await Promise.all([
+        prisma.transactionRejectionLog.findMany({
+          where: {
+            createdAt: { gte: since },
+            returnCodeNormalized: { in: MONITORED_CODES },
+          },
+          take: 1000,
+          orderBy: { createdAt: 'desc' },
+          select: {
+            returnCodeNormalized: true,
+            amount: true,
+            createdAt: true,
+          },
+        }),
+        prisma.transactionRejectionLog.count({
+          where: {
+            createdAt: { gte: since },
+            rejectionCategory: 'UNKNOWN_CODE',
+          },
+        }),
+        prisma.logCielo.count({
+          where: {
+            createdAt: { gte: since },
+            OR: [
+              { payload: { contains: '../' } },
+              { payload: { contains: '..\\' } },
+              { payload: { contains: '%2e%2e', mode: 'insensitive' } },
+              { endpoint: { contains: '../' } },
+            ],
+          },
+        }),
+        prisma.localReservation.findMany({
+          where: { createdAt: { gte: since } },
+          orderBy: { createdAt: 'desc' },
+          take: 500,
+          select: {
+            resNumber: true,
+            merchantOrderId: true,
+            amountInCents: true,
+            status: true,
+            customerData: true,
+            createdAt: true,
+          },
+        }),
+      ]);
+      const recentReservations = recentReservationsDesc.reverse();
+
+      const countBy = (code: string) => events.filter(e => e.returnCodeNormalized === code).length;
+      const gtCount = countBy('GT');
+      const gkCount = countBy('GK');
+      const gfCount = countBy('GF');
+      const gdCount = countBy('GD');
+      const gaCount = countBy('GA');
+      const fgCount = countBy('FG');
+      const credCount = events.filter(e => ['83', '132', '401', 'HTTP_401', 'MPI900', 'GET_TOKEN_HTTP_ERROR', 'NO_ACCESS_TOKEN'].includes(e.returnCodeNormalized || '')).length;
+      const centinelCount = events.filter(e => ['10001', 'BP901'].includes(e.returnCodeNormalized || '')).length;
+
+      // Análise de anomalias em reservas (R$ 0 / <= R$ 10, método UNKNOWN, estação inválida e rajadas < 10s)
+      let lowValueOrZeroCount = 0;
+      let unknownPaymentCount = 0;
+      let burstPairsCount = 0;
+
+      for (let i = 0; i < recentReservations.length; i++) {
+        const r = recentReservations[i];
+        const cents = r.amountInCents || 0;
+        let pm = 'UNKNOWN';
+        try {
+          const cd = typeof r.customerData === 'string' ? JSON.parse(r.customerData) : (r.customerData || {});
+          pm = String(cd.paymentMethod || 'UNKNOWN').toUpperCase();
+        } catch {}
+
+        if (cents <= 1000 && r.status !== 'CANCELLED') lowValueOrZeroCount++;
+        if (pm === 'UNKNOWN') unknownPaymentCount++;
+
+        if (i > 0) {
+          const diffMs = r.createdAt.getTime() - recentReservations[i - 1].createdAt.getTime();
+          if (diffMs >= 0 && diffMs < 10_000) burstPairsCount++;
+        }
+      }
 
       const alerts: string[] = [];
       if (gtCount > 0) {
@@ -1193,11 +1375,29 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
       if (gkCount > 0) {
         alerts.push(`🚨 CRÍTICO: ${gkCount} bloqueio(s) temporário(s) de segurança ativo(s) pós-ataque (Código GK).`);
       }
+      if (suspiciousLogsCount > 0) {
+        alerts.push(`🚨 CRÍTICO: ${suspiciousLogsCount} evento(s) com padrão de Path Traversal ("../") detectado(s) em LogCielo!`);
+      }
+      if (credCount > 0) {
+        alerts.push(`🚨 CRÍTICO: ${credCount} falha(s) de credencial Cielo/MPI (códigos 83/132/401/MPI900) nas últimas ${hours}h!`);
+      }
+      if (unknownPaymentCount > 0 || lowValueOrZeroCount > 0) {
+        alerts.push(`⚠️ ALTA PRIORIDADE: ${lowValueOrZeroCount} reserva(s) ativas com valor <= R$ 10,00 e ${unknownPaymentCount} reserva(s) com pagamento UNKNOWN.`);
+      }
+      if (burstPairsCount >= 3) {
+        alerts.push(`⚠️ ALTA PRIORIDADE: Rajada anômala detectada (${burstPairsCount} reservas criadas com menos de 10s de intervalo).`);
+      }
+      if (centinelCount > 0) {
+        alerts.push(`⚠️ ALTA PRIORIDADE: ${centinelCount} erro(s) de inicialização Centinel 3DS (10001/BP901) — verificar integridade do 3DS.`);
+      }
       if (gfCount > 0) {
         alerts.push(`⚠️ ALTA PRIORIDADE: ${gfCount} recusa(s) por IP do servidor não liberado na Cielo (Código GF). Requer liberação no portal Cielo.`);
       }
       if (gdCount > 0) {
         alerts.push(`⚠️ ALTA PRIORIDADE: ${gdCount} recusa(s) por problema de cadastro/filiação do estabelecimento (Código GD).`);
+      }
+      if (unknownEventsCount > 0) {
+        alerts.push(`ℹ️ AVISO: ${unknownEventsCount} evento(s) com código ainda não mapeado (UNKNOWN_CODE) registrados no período.`);
       }
       if (gaCount > 0) {
         alerts.push(`ℹ️ AVISO: ${gaCount} retenção(ões) preventiva(s) pelo Lynx Online (Código GA).`);
@@ -1206,12 +1406,31 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
         alerts.push(`ℹ️ INFO: ${fgCount} recusa(s) de cartões AmEx (Código FG).`);
       }
 
+      const isCritical = gtCount > 0 || gkCount > 0 || suspiciousLogsCount > 0 || credCount > 0;
+      const isHigh = gfCount > 0 || gdCount > 0 || centinelCount > 0 || unknownPaymentCount > 0 || lowValueOrZeroCount > 0 || burstPairsCount >= 3;
+
       return {
-        statusSeguranca: (gtCount > 0 || gkCount > 0) ? 'CRÍTICO' : (gfCount > 0 || gdCount > 0) ? 'ALTA_PRIORIDADE' : 'OPERACIONAL_NORMAL',
+        statusSeguranca: isCritical ? 'CRÍTICO' : isHigh ? 'ALTA_PRIORIDADE' : 'OPERACIONAL_NORMAL',
         janelaHoras: hours,
         totalEventosEspeciais: events.length,
-        detalhesPorCodigo: { GT: gtCount, GK: gkCount, GF: gfCount, GD: gdCount, GA: gaCount, FG: fgCount },
-        alertasAtivos: alerts.length > 0 ? alerts : ['Nenhum incidente crítico ou bloqueio detectado na janela analisada.']
+        detalhesPorCodigo: {
+          GT: gtCount,
+          GK: gkCount,
+          GF: gfCount,
+          GD: gdCount,
+          GA: gaCount,
+          FG: fgCount,
+          CREDENCIAIS_MPI: credCount,
+          CENTINEL_3DS: centinelCount,
+          UNKNOWN_CODE: unknownEventsCount,
+        },
+        anomaliasMonitoradas: {
+          pathTraversalLogs: suspiciousLogsCount,
+          reservasValorBaixoOuZeroAtivas: lowValueOrZeroCount,
+          reservasPagamentoUnknown: unknownPaymentCount,
+          intervalosRajadaMenos10s: burstPairsCount,
+        },
+        alertasAtivos: alerts.length > 0 ? alerts : ['Nenhum incidente crítico ou anomalia detectada na janela analisada.'],
       };
     }
 
@@ -1292,6 +1511,15 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
 
       const cupons = await prisma.coupon.findMany({
         where,
+        select: {
+          code: true,
+          name: true,
+          discountType: true,
+          discountValue: true,
+          maxDiscount: true,
+          maxUses: true,
+          expiresAt: true,
+        },
         orderBy: { code: 'asc' },
         take: 30
       });
@@ -1314,23 +1542,35 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
       const code = String(args.code || '').trim().toUpperCase();
       if (!code) throw new Error('Código do cupom é obrigatório.');
 
-      const existing = await prisma.coupon.findUnique({ where: { code } });
+      const caps = await ensureCouponColumns();
+      const existing = await prisma.coupon.findUnique({ where: { code }, select: { id: true } });
       if (existing) {
         return { sucesso: false, mensagem: `O cupom com código "${code}" já existe no sistema.` };
       }
 
-      const newCoupon = await prisma.coupon.create({
-        data: {
-          code,
-          name: args.name || `Cupom Promocional ${code}`,
-          discountType: args.discountType || 'PERCENTAGE',
-          discountValue: Number(args.discountValue) || 10,
-          maxDiscount: args.maxDiscount ? Number(args.maxDiscount) : null,
-          maxUses: args.maxUses ? Number(args.maxUses) : null,
-          couponType: 'PROMOTIONAL',
-          stackable: false
-        }
-      });
+      const newCouponData = {
+        code,
+        name: args.name || `Cupom Promocional ${code}`,
+        discountType: args.discountType || 'PERCENTAGE',
+        discountValue: Number(args.discountValue) || 10,
+        maxDiscount: args.maxDiscount ? Number(args.maxDiscount) : null,
+        maxUses: args.maxUses ? Number(args.maxUses) : null,
+        couponType: 'PROMOTIONAL',
+        stackable: false,
+      };
+
+      const newCoupon: any = caps.hasCouponDualColumns
+        ? await prisma.coupon.create({
+            data: newCouponData,
+            select: {
+              id: true,
+              code: true,
+              discountType: true,
+              discountValue: true,
+              maxDiscount: true,
+            },
+          })
+        : await insertCouponLegacy(newCouponData);
 
       return {
         sucesso: true,
@@ -1351,7 +1591,9 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
       const tipo = args.tipo || 'CIELO';
       const limit = Math.min(25, Math.max(1, args.limit || 10));
       const termo = String(args.search || args.termo || args.query || args.resNumber || '').trim();
-      const logRange = getDateRange(args.dataInicial, args.dataFinal);
+      const customLogRange = getDateRange(args.dataInicial, args.dataFinal);
+      const defaultedWindow = !customLogRange && Boolean(termo);
+      const effectiveLogRange = customLogRange || (termo ? { gte: new Date(Date.now() - 7 * 86400_000) } : undefined);
 
       if (tipo === 'XRS') {
         const whereClause: any = termo ? {
@@ -1360,7 +1602,7 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
             { xmlResponse: { contains: termo } }
           ]
         } : {};
-        if (logRange) whereClause.createdAt = logRange;
+        if (effectiveLogRange) whereClause.createdAt = effectiveLogRange;
 
         const xrsLogs = await prisma.logXRS.findMany({
           where: whereClause,
@@ -1370,6 +1612,7 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
         return {
           tipo: 'XRS',
           termoFiltrado: termo || null,
+          ...(defaultedWindow ? { janelaPadraoDias: 7 } : {}),
           total: xrsLogs.length,
           logs: xrsLogs.map(l => ({
             id: l.id,
@@ -1387,7 +1630,7 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
           { response: { contains: termo } }
         ]
       } : {};
-      if (logRange) whereCielo.createdAt = logRange;
+      if (effectiveLogRange) whereCielo.createdAt = effectiveLogRange;
 
       const cieloLogs = await prisma.logCielo.findMany({
         where: whereCielo,
@@ -1397,6 +1640,7 @@ export async function executeAITool(toolName: string, args: Record<string, any>)
       return {
         tipo: 'CIELO',
         termoFiltrado: termo || null,
+        ...(defaultedWindow ? { janelaPadraoDias: 7 } : {}),
         total: cieloLogs.length,
         logs: cieloLogs.map(l => ({
           id: l.id,

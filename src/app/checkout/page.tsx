@@ -8,7 +8,11 @@ import { calculateRentalDays, formatRentalDays } from "@/lib/europcar/rentalDura
 import { isZeroExcessBooking } from "@/lib/europcar/protectionSummary";
 import { buildCheckoutTariffSwitch, computeCheckoutSavings } from "@/lib/europcar/tariffComparison";
 import PaymentSplitBlocks from "@/components/checkout/PaymentSplitBlocks";
+import CheckoutSecurityPopup from "@/components/checkout/CheckoutSecurityPopup";
+import { safeTermsHref } from "@/lib/termsUrlPolicy";
 import { useEtoPaymentSplit } from "./usePaymentSplit";
+import { formatPhoneInput } from "@/lib/europcar/driverDocument";
+import { resolveStationScope } from "@/lib/coupon/couponPricing";
 
 // Helper: detecta se um item representa correntes para neve
 const isSnowChainsItem = (item: any): boolean => {
@@ -50,7 +54,9 @@ export default function CheckoutPage() {
   const [email, setEmail] = useState("");
   const [emailError, setEmailError] = useState("");
   const [telefone, setTelefone] = useState("");
+  const [documentType, setDocumentType] = useState<"CPF" | "PASSPORT">("CPF");
   const [cpf, setCpf] = useState("");
+  const [passport, setPassport] = useState("");
   const [loyaltyProgramId, setLoyaltyProgramId] = useState("");
   const [loyaltyProgramName, setLoyaltyProgramName] = useState("");
   const [loyaltyPrograms, setLoyaltyPrograms] = useState<any[]>([]);
@@ -64,22 +70,89 @@ export default function CheckoutPage() {
   const [couponError, setCouponError] = useState("");
   const [acceptCouponTerms, setAcceptCouponTerms] = useState(false);
 
-  const handleValidateCoupon = async () => {
-    if (!couponCode.trim()) return;
+  const handleValidateCoupon = async (overrideCode?: unknown) => {
+    const rawCode = typeof overrideCode === "string" ? overrideCode : couponCode;
+    const codeToUse = rawCode.toUpperCase().trim();
+    if (!codeToUse) return;
     setCouponLoading(true);
     setCouponError("");
     setCouponResult(null);
     try {
+      const sc = booking?.stationCountry;
+      const ps = booking?.pickupStation || booking?.car?.pickupLoc;
+      const scope = resolveStationScope(sc, ps);
+      const isZeroExcess = isZeroExcessBooking(booking);
+      const isEto = booking?.tariffType === "ETO";
+      const markupPct = isEto ? (Number(booking?.etoMarginPercent ?? paymentSplit?.onlineMarkupPercent ?? 0)) : 0;
+      const markupFactor = isEto && markupPct > 0 ? 1 + markupPct / 100 : 1;
+      const hasOptionalExtras = Boolean((booking?.xrsEquipment?.length || 0) > 0 || (booking?.xrsInsurances?.length || 0) > 0);
+      const rawBaseBRL = isEto
+        ? (Number(booking?.coupon?.baseRateNetBRL) ||
+           Number(booking?.packageNetBRL) ||
+           (!hasOptionalExtras && Number(paymentSplit?.online?.netSubtotalBRL) > 0 ? Number(paymentSplit?.online?.netSubtotalBRL) : 0) ||
+           Math.round((Math.max(0, (Number(booking?.car?.totalRateEstimateInBookingCurrency) || 0) - (Number(booking?.car?.mandatorySnowBRL) || 0)) / markupFactor) * 100) / 100)
+        : (Number(booking?.car?.baseRateEstimateInBookingCurrency) || Number(booking?.car?.totalRateEstimateInBookingCurrency) || Number(booking?.car?.totalRateEstimate) || 0);
+      const rawBaseLocal = isEto
+        ? (Number(booking?.coupon?.baseRateNetLocal ?? booking?.coupon?.baseRateLocal) ||
+           Number(booking?.packageNetLocal) ||
+           (!hasOptionalExtras && Number(paymentSplit?.online?.netSubtotalLocal) > 0 ? Number(paymentSplit?.online?.netSubtotalLocal) : 0) ||
+           Math.round((Math.max(0, (Number(booking?.car?.totalRateEstimate) || 0) - (Number(booking?.car?.mandatorySnowLocal) || 0)) / markupFactor) * 100) / 100)
+        : (Number(booking?.car?.baseRateEstimate) || Number(booking?.car?.totalRateEstimate) || 0);
+
       const res = await fetch("/api/coupons/validate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: couponCode.toUpperCase().trim(), customerEmail: email, orderValue: 0 }),
+        body: JSON.stringify({
+          code: codeToUse,
+          customerEmail: email,
+          orderValue: rawBaseBRL,
+          stationCountry: sc,
+          pickupStation: ps,
+          baseRateBRL: rawBaseBRL,
+          baseRateLocal: rawBaseLocal,
+          appliedMarkupPercent: markupPct,
+          isPremiumTariff: isZeroExcess,
+        }),
       });
       const data = await res.json();
-      if (data.valid) {
-        setCouponResult(data);
+      if (data.valid && data.eligible !== false) {
+        setCouponCode(codeToUse);
+        const verifiedDiscBRL = Number(data.discountBRL ?? data.discountAmount) || 0;
+        setCouponResult({ ...data, discountBRL: verifiedDiscBRL });
+        const nextCoupon = {
+          code: codeToUse,
+          eligible: true,
+          scope: data.scope || scope,
+          requestedPercent: data.requestedPercent,
+          appliedPercent: data.appliedPercent,
+          appliedMarkupBefore: data.appliedMarkupBefore ?? markupPct,
+          effectiveMarkupAfter: data.effectiveMarkupAfter ?? markupPct,
+          baseRateNetBRL: data.baseRateBRL || rawBaseBRL,
+          baseRateLocal: data.baseRateLocal || rawBaseLocal,
+          discountBRL: verifiedDiscBRL,
+          discountLocal: data.discountLocal || 0,
+          requirePremiumForInternational: data.requirePremiumForInternational === true,
+          isPremiumTariff: isZeroExcess,
+          discountLabel: data.discountLabel,
+          benefitHeadline: data.benefitHeadline || data.message,
+        };
+        setBooking((prev: any) => {
+          if (!prev) return prev;
+          const updated = { ...prev, coupon: nextCoupon };
+          try { sessionStorage.setItem("europcar_booking", JSON.stringify(updated)); } catch {}
+          return updated;
+        });
+        if (nextCoupon.scope === "INTERNATIONAL" && paymentMethod === "BALCAO") {
+          setPaymentMethod("CREDIT");
+        }
       } else {
-        setCouponError(data.message || "Cupom inválido.");
+        setCouponError(data.benefitHeadline || data.message || "Cupom inválido.");
+        setBooking((prev: any) => {
+          if (!prev || !prev.coupon) return prev;
+          const { coupon: _c, ...rest } = prev;
+          try { sessionStorage.setItem("europcar_booking", JSON.stringify(rest)); } catch {}
+          return rest;
+        });
       }
     } catch {
       setCouponError("Erro ao validar cupom.");
@@ -87,7 +160,18 @@ export default function CheckoutPage() {
     setCouponLoading(false);
   };
 
-  const removeCoupon = () => { setCouponResult(null); setCouponCode(""); setCouponError(""); };
+  const removeCoupon = () => {
+    setCouponResult(null);
+    setCouponCode("");
+    setCouponError("");
+    setAcceptCouponTerms(false);
+    setBooking((prev: any) => {
+      if (!prev || !prev.coupon) return prev;
+      const { coupon: _c, ...rest } = prev;
+      try { sessionStorage.setItem("europcar_booking", JSON.stringify(rest)); } catch {}
+      return rest;
+    });
+  };
 
   // Auto-preencher cupom se veio por link de referral (cookie)
   useEffect(() => {
@@ -102,23 +186,13 @@ export default function CheckoutPage() {
   }, []);
 
   // Mascaras e Validações
-  const maskPhone = (value: string) => {
-    let r = value.replace(/\D/g, "");
-    if (r.length > 13) r = r.substring(0, 13);
+  const maskPhone = (value: string) => formatPhoneInput(value);
 
-    // +55 (11) 99999-9999
-    if (r.length > 11) {
-      return `+${r.substring(0, 2)} (${r.substring(2, 4)}) ${r.substring(4, 9)}-${r.substring(9, 13)}`;
-    } else if (r.length > 7) {
-      return `+${r.substring(0, 2)} (${r.substring(2, 4)}) ${r.substring(4, 8)}-${r.substring(8, 12)}`;
-    } else if (r.length > 4) {
-      return `+${r.substring(0, 2)} (${r.substring(2, 4)}) ${r.substring(4)}`;
-    } else if (r.length > 2) {
-      return `+${r.substring(0, 2)} (${r.substring(2)}`;
-    } else if (r.length > 0) {
-      return `+${r}`;
+  const handleDocumentTypeChange = (nextType: "CPF" | "PASSPORT") => {
+    setDocumentType(nextType);
+    if (nextType === "PASSPORT" && paymentMethod === "PIX") {
+      setPaymentMethod(booking?.tariffType === "ETO" ? "CREDIT" : "BALCAO");
     }
-    return r;
   };
 
   const validateEmail = (email: string) => {
@@ -128,6 +202,11 @@ export default function CheckoutPage() {
 
   // Pagamento
   const [paymentMethod, setPaymentMethod] = useState<"BALCAO" | "CREDIT" | "PIX" | "VOUCHER_ETO" | "VOUCHER_EXO">("BALCAO");
+  useEffect(() => {
+    if (booking?.coupon?.eligible !== false && booking?.coupon?.scope === "INTERNATIONAL" && paymentMethod === "BALCAO") {
+      setPaymentMethod("CREDIT");
+    }
+  }, [booking?.coupon?.scope, booking?.coupon?.eligible, paymentMethod]);
   const [ccName, setCcName] = useState("");
   const [ccNumber, setCcNumber] = useState("");
   const [ccValidity, setCcValidity] = useState("");
@@ -198,6 +277,7 @@ export default function CheckoutPage() {
 
   useEffect(() => {
     // Cliente que chegou por um link de vendedor: token + dados do condutor pré-preenchidos
+    let linkHasCpf = false;
     const tk = sessionStorage.getItem("europcar_payment_link_token");
     if (tk) {
       setPaymentLinkToken(tk);
@@ -208,7 +288,14 @@ export default function CheckoutPage() {
           if (c.sobrenome) setSobrenome(c.sobrenome);
           if (c.email) setEmail(c.email);
           if (c.telefone) setTelefone(c.telefone);
-          if (c.cpf) setCpf(c.cpf);
+          if (c.cpf) {
+            setCpf(c.cpf);
+            linkHasCpf = true;
+          }
+          if (c.documentType === "PASSPORT" || (!c.cpf && c.passport)) {
+            setDocumentType("PASSPORT");
+            if (c.passport) setPassport(c.passport);
+          }
           if (c.flightNumber) setFlightNumber(c.flightNumber);
           if (c.loyaltyProgramId) setLoyaltyProgramId(c.loyaltyProgramId);
           if (c.loyaltyProgramName) setLoyaltyProgramName(c.loyaltyProgramName);
@@ -228,6 +315,9 @@ export default function CheckoutPage() {
         try { sessionStorage.setItem("europcar_booking", JSON.stringify(parsed)); } catch {}
       }
       setBooking(parsed);
+      if (!linkHasCpf && parsed.driverCountry && parsed.driverCountry.toUpperCase() !== "BR") {
+        setDocumentType("PASSPORT");
+      }
       if (parsed.pickupStationName) setPickupStationName(parsed.pickupStationName);
       if (parsed.returnStationName) setReturnStationName(parsed.returnStationName);
       if (parsed.pickupStationAddress) setPickupStationAddress(parsed.pickupStationAddress);
@@ -235,6 +325,35 @@ export default function CheckoutPage() {
       // ETO tariff: force payment method to CREDIT (no Balcão allowed)
       if (parsed.tariffType === 'ETO' && paymentMethod === 'BALCAO') {
         setPaymentMethod('CREDIT');
+      }
+      // Hidrata cupom vindo da Step 1/2/3 automaticamente
+      if (parsed.coupon?.code) {
+        setCouponCode(parsed.coupon.code);
+        if (parsed.coupon.eligible !== false) {
+          setCouponResult({
+            valid: true,
+            eligible: true,
+            code: parsed.coupon.code,
+            scope: parsed.coupon.scope,
+            requestedPercent: parsed.coupon.requestedPercent,
+            appliedPercent: parsed.coupon.appliedPercent,
+            appliedMarkupBefore: parsed.coupon.appliedMarkupBefore,
+            effectiveMarkupAfter: parsed.coupon.effectiveMarkupAfter,
+            baseRateBRL: parsed.coupon.baseRateNetBRL ?? parsed.coupon.baseRateBRL,
+            baseRateLocal: parsed.coupon.baseRateLocal,
+            discountBRL: parsed.coupon.discountBRL,
+            discountLocal: parsed.coupon.discountLocal,
+            requirePremiumForInternational: parsed.coupon.requirePremiumForInternational,
+            isPremiumTariff: parsed.coupon.isPremiumTariff,
+            discountLabel:
+              parsed.coupon.discountLabel ||
+              `${parsed.coupon.appliedPercent || 0}% OFF ${(parsed.coupon.scope || resolveStationScope(parsed.stationCountry, parsed.pickupStation)) === "INTERNATIONAL" ? "no pacote" : "nas diárias"}`,
+            message: parsed.coupon.benefitHeadline || parsed.coupon.message || "Cupom aplicado com sucesso!",
+          });
+          if (parsed.coupon.scope === "INTERNATIONAL" && paymentMethod === "BALCAO") {
+            setPaymentMethod("CREDIT");
+          }
+        }
       }
       // Journey tracking — Step 4: Reached checkout
       try {
@@ -284,7 +403,9 @@ export default function CheckoutPage() {
                 extrasTotal: extrasTotal,
                 carPrice: baseCarPrice,
                 totalPrice: totalPrice,
+                ...(parsed.coupon?.code ? { coupon: parsed.coupon } : {}),
               },
+              ...(parsed.coupon?.code ? { couponCode: parsed.coupon.code, couponDiscountBRL: parsed.coupon.discountBRL || 0 } : {}),
               paymentMethod: parsed.tariffType === 'ETO' ? 'CREDIT' : paymentMethod,
             }),
           }).catch(() => { });
@@ -509,7 +630,7 @@ export default function CheckoutPage() {
           setTermsAvailable({
             reserva: data.some((d: any) => d.type === 'RESERVA'),
             pais: !!paisDoc,
-            paisUrl: paisDoc?.mimeType === 'text/uri-list' ? paisDoc.fileName : '/api/terms/pais',
+            paisUrl: paisDoc?.mimeType === 'text/uri-list' ? safeTermsHref(paisDoc.fileName, '/api/terms/pais') : '/api/terms/pais',
             brasil: data.some((d: any) => d.type === 'BRASIL_ONLINE'),
           });
         }
@@ -666,6 +787,9 @@ export default function CheckoutPage() {
           if (d.status === "PAID" && d.resNumber) {
             setResNumber(d.resNumber);
             clearInterval(pollTimer);
+            if (d.conversionToken) {
+              try { sessionStorage.setItem(`europcar_conversion_tk_${d.resNumber}`, d.conversionToken); } catch {}
+            }
             // Journey tracking — Step 5: PIX payment confirmed
             try {
               const sessionId = sessionStorage.getItem("europcar_journey_session");
@@ -761,11 +885,30 @@ export default function CheckoutPage() {
     ? parseFloat(standardQuote.totalRateEstimateInBookingCurrency || standardQuote.totalRateInBookingCurrency || 0)
     : 0;
 
-  // Economia = preço cheio (standardQuote) − preço contratado (car)
+  // Economia = preço cheio (standardQuote) − preço contratado (car), OU desconto capturado na aplicação do CID POA em Passo 2
+  const poaPromotion = booking?.poaPromotion && activeTariffType !== 'ETO' ? booking.poaPromotion : null;
   const discountXRS = standardTotalXRS > 0 && totalRateXRS > 0 ? standardTotalXRS - totalRateXRS : 0;
   const discountBRL = standardTotalBRL > 0 && totalBRL > 0 ? standardTotalBRL - totalBRL : 0;
+  const poaPromoSavingsBRL =
+    paymentMethod === 'BALCAO'
+      ? (poaPromotion && Number(poaPromotion.savingsBRL) > 0.01
+          ? Number(poaPromotion.savingsBRL)
+          : (discountBRL > 0.01 && contractID ? discountBRL : 0))
+      : 0;
+  const poaPromoSavingsLocal =
+    paymentMethod === 'BALCAO'
+      ? (poaPromotion && Number(poaPromotion.savingsLocal) > 0.01
+          ? Number(poaPromotion.savingsLocal)
+          : (discountXRS > 0.01 && contractID ? discountXRS : 0))
+      : 0;
+  const poaPromoPct =
+    poaPromotion && Number(poaPromotion.actualDiscountPct) > 0
+      ? Number(poaPromotion.actualDiscountPct)
+      : (standardTotalBRL > 0 && poaPromoSavingsBRL > 0.01
+          ? Math.round((poaPromoSavingsBRL / standardTotalBRL) * 100)
+          : 0);
   const hasContract = contractID !== "";  // tag aparece SEMPRE quando há contrato
-  const hasDiscountValue = discountXRS > 0.01; // valor exato só quando getQuote funcionou
+  const hasDiscountValue = discountXRS > 0.01 || poaPromoSavingsBRL > 0.01; // valor exato quando capturado ou via getQuote
 
   const exchangeRate = parseFloat(car?.exchangeRate || booking?.car?.exchangeRate || '1') || 1;
   const hasLocal = currency !== 'BRL' && exchangeRate > 0;
@@ -848,9 +991,18 @@ export default function CheckoutPage() {
   }, 0);
 
   // Valor a cobrar online = total XRS − sobretaxa aeroporto (paga no balcão)
+  const checkoutScope = resolveStationScope(booking?.stationCountry, booking?.pickupStation || car?.pickupLoc);
+  const isBrazilReservation = checkoutScope === "NATIONAL";
+  const isIntlCouponActive = !isBrazilReservation && !!couponResult && couponResult.eligible !== false;
+  const activeCouponDiscountBRL =
+    activeTariffType === "ETO"
+      ? (paymentSplit?.coupon?.discountBRL ?? (!paymentSplit && couponResult?.eligible !== false ? Number(couponResult?.discountBRL ?? couponResult?.discountAmount) || 0 : 0))
+      : (isBrazilReservation && couponResult && couponResult.eligible !== false ? Math.max(0, Number(couponResult.discountBRL ?? couponResult.discountAmount) || 0) : 0);
+
   // ETO com regra por linha: on-line = linhas com payer ba (payerList) + margem do painel.
   // Com o split ativo NUNCA cai no cálculo antigo: sem linha com ba, on-line = 0 (tudo no balcão).
-  const legacyBaseAmountBRL = Math.max(0, (totalBRL > 0 ? totalBRL : totalRateXRS) - airportSurchargeBRL);
+  const legacyCouponDeductionBRL = !paymentSplit && couponResult?.eligible !== false ? (Number(couponResult?.discountBRL ?? couponResult?.discountAmount) || 0) : 0;
+  const legacyBaseAmountBRL = Math.max(0, (totalBRL > 0 ? totalBRL : totalRateXRS) - airportSurchargeBRL - legacyCouponDeductionBRL);
   const baseAmountBRL = paymentSplit ? (paymentSplit.online?.subtotalBRL ?? 0) : legacyBaseAmountBRL;
   const amountInCents = Math.round(baseAmountBRL * 100);
   const splitLoading = activeTariffType === 'ETO' && (splitStatus === 'loading' || splitStatus === 'idle');
@@ -861,10 +1013,22 @@ export default function CheckoutPage() {
   for (const ins of booking?.xrsInsurances || []) if (ins?.code && ins?.name) splitNameOverrides[String(ins.code).toUpperCase()] = ins.name;
   for (const eq of booking?.xrsEquipment || []) if (eq?.code && eq?.name) splitNameOverrides[String(eq.code).toUpperCase()] = eq.name;
   const rememberSplitForConfirmation = (res: string, serverSplit?: any) => {
-    if (paymentMethod === 'BALCAO') return;
     const s = serverSplit || paymentSplit;
-    if (!res || !s) return;
-    try { sessionStorage.setItem(`europcar_payment_split_${res}`, JSON.stringify(s)); } catch { }
+    if (!res) return;
+    if (s && paymentMethod !== 'BALCAO') {
+      try { sessionStorage.setItem(`europcar_payment_split_${res}`, JSON.stringify(s)); } catch { }
+    }
+    if (couponResult && couponResult.eligible !== false && !tariffSwitch.isSwitchedToPoa && activeCouponDiscountBRL > 0) {
+      try {
+        sessionStorage.setItem(`europcar_coupon_${res}`, JSON.stringify({
+          code: couponCode.toUpperCase().trim(),
+          scope: couponResult.scope,
+          appliedPercent: couponResult.appliedPercent,
+          discountBRL: activeCouponDiscountBRL,
+          discountLabel: couponResult.discountLabel,
+        }));
+      } catch { }
+    }
   };
 
   // Para BALCÃO: total completo = veículo + proteções (xrsInsurances) + equipamentos + extras DB
@@ -882,7 +1046,8 @@ export default function CheckoutPage() {
     return s + parseFloat(ins.priceBRL || 0);
   }, 0);
   // Full amount for BALCÃO confirmation page and EUR display (all paid at counter)
-  const balcaoFullAmountCents = Math.round(((totalBRL > 0 ? totalBRL : totalRateXRS) + _extrasSumBRL + _equipSumBRL + _insSumBRL) * 100);
+  const poaCouponDeductionBRL = isBrazilReservation && couponResult?.eligible !== false ? (Number(couponResult?.discountBRL ?? couponResult?.discountAmount) || 0) : 0;
+  const balcaoFullAmountCents = Math.round(Math.max(0, (totalBRL > 0 ? totalBRL : totalRateXRS) + _extrasSumBRL + _equipSumBRL + _insSumBRL - poaCouponDeductionBRL) * 100);
   const checkoutSavings = computeCheckoutSavings({
     poaOffer: booking?.poaOffer,
     etoOffer: booking?.etoOffer,
@@ -912,13 +1077,23 @@ export default function CheckoutPage() {
   // (falha, não elegível, desabilitado) — a cobrança segue sem Liability Shift.
   const submitReservation = async (threeDsAuth?: { cavv: string; xid: string; eci: string; version: string; referenceId: string }) => {
     try {
+      const journeySessionId = sessionStorage.getItem("europcar_journey_session") || undefined;
       const res = await fetch("/api/reservas", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           bookingData: activeBooking,
           paymentLinkToken: paymentLinkToken || undefined,
-          customerData: { nome, sobrenome, email, telefone, cpf, ...buildOptionalTravelData(),
+          customerData: {
+            nome,
+            sobrenome,
+            email,
+            telefone,
+            documentType,
+            cpf: documentType === "CPF" ? cpf : "",
+            passport: documentType === "PASSPORT" ? passport : "",
+            journeySessionId,
+            ...buildOptionalTravelData(),
             ...(pidAcknowledged ? { pidAcknowledged: true, pidAcknowledgedAt: new Date().toISOString() } : {}),
           },
           paymentData: {
@@ -940,13 +1115,23 @@ export default function CheckoutPage() {
           xrsInsurances: booking?.xrsInsurances || [],
           voucherData: undefined,
           // Cupom de desconto
-          ...(couponResult && paymentMethod !== 'BALCAO' ? {
+          ...(couponResult && couponResult.eligible !== false && !tariffSwitch.isSwitchedToPoa ? {
             couponData: {
-              code: couponCode,
+              code: couponCode.toUpperCase().trim(),
+              scope: couponResult.scope,
+              appliedPercent: couponResult.appliedPercent,
+              discountBRL: activeCouponDiscountBRL,
+              discountLocal: couponResult.discountLocal || paymentSplit?.coupon?.discountLocal || 0,
+              baseRateBRL: couponResult.baseRateBRL || booking?.coupon?.baseRateNetBRL || 0,
+              appliedMarkupBefore: couponResult.appliedMarkupBefore ?? booking?.coupon?.appliedMarkupBefore ?? 0,
+              effectiveMarkupAfter: couponResult.effectiveMarkupAfter ?? booking?.coupon?.effectiveMarkupAfter ?? 0,
+              isPremiumTariff: isZeroExcessBooking(activeBooking),
               discountLabel: couponResult.discountLabel,
               accepted: acceptCouponTerms,
               acceptedAt: new Date().toISOString(),
-              acceptedText: "Desconto válido exclusivamente para pagamentos via cartão de crédito ou PIX",
+              acceptedText: isBrazilReservation
+                ? "Desconto aplicado sobre o Base Rate da locação nacional"
+                : "Desconto válido exclusivamente para pagamentos pré-pagos com Tarifa Premium sobre o Base Rate",
             },
           } : {}),
         }),
@@ -987,6 +1172,9 @@ export default function CheckoutPage() {
           } catch { }
           // Redirect to thank you page after a brief delay (let on-request UI show first)
           rememberSplitForConfirmation(json.resNumber, json.paymentSplit);
+          if (json.conversionToken) {
+            try { sessionStorage.setItem(`europcar_conversion_tk_${json.resNumber}`, json.conversionToken); } catch {}
+          }
           setTimeout(() => {
             window.location.href = (() => {
               const redirectAmount = paymentMethod === 'BALCAO' ? balcaoFullAmountCents : amountInCents;
@@ -1024,6 +1212,9 @@ export default function CheckoutPage() {
           } catch { }
           // Redirect to thank you page
           rememberSplitForConfirmation(json.resNumber, json.paymentSplit);
+          if (json.conversionToken) {
+            try { sessionStorage.setItem(`europcar_conversion_tk_${json.resNumber}`, json.conversionToken); } catch {}
+          }
           window.location.href = (() => {
               const redirectAmount = paymentMethod === 'BALCAO' ? balcaoFullAmountCents : amountInCents;
               const base = `/obrigado?res=${encodeURIComponent(json.resNumber)}&method=${paymentMethod === 'BALCAO' ? 'BALCAO' : 'CREDIT'}&amount=${redirectAmount}`;
@@ -1056,7 +1247,9 @@ export default function CheckoutPage() {
                     name: customerName,
                     email,
                     phone: telefone,
-                    cpf,
+                    cpf: documentType === "CPF" ? cpf : "",
+                    passport: documentType === "PASSPORT" ? passport : "",
+                    documentType,
                   },
                   attemptError: errorMsg,
                   lastAttemptAt: new Date().toISOString(),
@@ -1094,7 +1287,9 @@ export default function CheckoutPage() {
                   name: customerName,
                   email,
                   phone: telefone,
-                  cpf,
+                  cpf: documentType === "CPF" ? cpf : "",
+                  passport: documentType === "PASSPORT" ? passport : "",
+                  documentType,
                 },
                 attemptError: "Falha de conexão / timeout ao processar reserva",
                 lastAttemptAt: new Date().toISOString(),
@@ -1133,7 +1328,16 @@ export default function CheckoutPage() {
         body: JSON.stringify({
           bookingData: booking,
           amountInCents,
-          customerData: { nome, sobrenome, email, telefone, cpf, ...buildOptionalTravelData() },
+          customerData: {
+            nome,
+            sobrenome,
+            email,
+            telefone,
+            documentType,
+            cpf: documentType === "CPF" ? cpf : "",
+            passport: documentType === "PASSPORT" ? passport : "",
+            ...buildOptionalTravelData(),
+          },
         }),
       });
       const json = await res.json();
@@ -1155,6 +1359,21 @@ export default function CheckoutPage() {
       return;
     }
     setEmailError("");
+
+    const isDocumentRequired = paymentMethod === "PIX" || paymentMethod === "CREDIT";
+    if (isDocumentRequired && documentType === "CPF" && cpf.replace(/\D/g, "").length < 11) {
+      alert("Por favor, informe um CPF válido com 11 dígitos.");
+      return;
+    }
+    if (documentType === "PASSPORT" && ((isDocumentRequired && passport.trim().length < 4) || (passport.trim().length > 0 && passport.trim().length < 4))) {
+      alert("Por favor, informe um número de passaporte válido.");
+      return;
+    }
+    if (documentType === "PASSPORT" && paymentMethod === "PIX") {
+      alert("O pagamento via PIX está disponível apenas para portadores de CPF. Utilize Cartão de Crédito.");
+      setPaymentMethod(booking?.tariffType === "ETO" ? "CREDIT" : "BALCAO");
+      return;
+    }
 
     // 🇮🇹 Alerta PID+CNH para reservas na Itália — exige confirmação antes de prosseguir
     const isItalyReservation = (booking?.stationCountry || '').toUpperCase() === 'IT';
@@ -1782,12 +2001,58 @@ export default function CheckoutPage() {
                     value={telefone}
                     onChange={e => setTelefone(maskPhone(e.target.value))}
                     className="w-full border rounded p-3 outline-none focus:border-[#008d36]"
-                    placeholder="+55 (11) 99999-9999"
+                    placeholder={documentType === "PASSPORT" ? "+1 415 555 0199" : "+55 (11) 99999-9999"}
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-gray-700 mb-1">CPF</label>
-                  <input required value={cpf} onChange={e => setCpf(e.target.value)} className="w-full border rounded p-3 outline-none focus:border-[#008d36]" placeholder="000.000.000-00" />
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-bold text-gray-700">
+                      {documentType === "CPF" ? "CPF" : "Passaporte"}
+                      {paymentMethod === "BALCAO" && (
+                        <span className="text-gray-400 font-normal ml-1">(Opcional no balcão)</span>
+                      )}
+                    </label>
+                    <div className="inline-flex rounded border border-gray-200 bg-gray-50 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => handleDocumentTypeChange("CPF")}
+                        className={`px-2 py-0.5 rounded font-bold transition-colors ${documentType === "CPF" ? "bg-[#008d36] text-white" : "text-gray-600 hover:text-gray-900"}`}
+                      >
+                        Brasileiro
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDocumentTypeChange("PASSPORT")}
+                        className={`px-2 py-0.5 rounded font-bold transition-colors ${documentType === "PASSPORT" ? "bg-[#008d36] text-white" : "text-gray-600 hover:text-gray-900"}`}
+                      >
+                        Estrangeiro
+                      </button>
+                    </div>
+                  </div>
+                  {documentType === "CPF" ? (
+                    <input
+                      required={paymentMethod === "PIX" || paymentMethod === "CREDIT"}
+                      value={cpf}
+                      onChange={e => setCpf(e.target.value)}
+                      className="w-full border rounded p-3 outline-none focus:border-[#008d36]"
+                      placeholder="000.000.000-00"
+                    />
+                  ) : (
+                    <>
+                      <input
+                        required={paymentMethod === "PIX" || paymentMethod === "CREDIT"}
+                        value={passport}
+                        onChange={e => setPassport(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 20))}
+                        className="w-full border rounded p-3 outline-none focus:border-[#008d36] uppercase"
+                        placeholder="Ex: AB123456"
+                      />
+                      <span className="block text-[10px] text-gray-500 mt-1">
+                        {paymentMethod === "BALCAO"
+                          ? "Opcional para pagamento no balcão — você pode apresentar o documento na retirada."
+                          : "Sem CPF? Informe o passaporte (pagamento via Cartão de Crédito)."}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1826,8 +2091,8 @@ export default function CheckoutPage() {
             <div className="bg-white rounded-lg border border-gray-200 p-5 md:p-8 shadow-sm">
               <h2 className="text-xl font-black text-gray-900 mb-6">2. Forma de Pagamento</h2>
 
-              {/* Banner de economia (quando há tarifa POA comparativa para tarifa ETO) */}
-              {originalTariffType === 'ETO' && tariffSwitch.hasPoaOption && checkoutSavings.hasSavings && (
+              {/* Banner de economia (quando há tarifa POA comparativa para tarifa ETO e não há cupom internacional) */}
+              {originalTariffType === 'ETO' && tariffSwitch.hasPoaOption && checkoutSavings.hasSavings && !isIntlCouponActive && (
                 paymentMethod !== 'BALCAO' ? (
                   <div
                     data-testid="checkout-savings-banner"
@@ -1864,6 +2129,7 @@ export default function CheckoutPage() {
                     </p>
                     <button
                       type="button"
+                      data-testid="checkout-switch-back-online"
                       onClick={() => setPaymentMethod('CREDIT')}
                       className="mt-2.5 inline-flex items-center gap-1.5 bg-[#008d36] hover:bg-[#007530] text-white font-black text-xs px-4 py-2 rounded-lg transition-colors"
                     >
@@ -1874,8 +2140,8 @@ export default function CheckoutPage() {
               )}
 
               <div className="space-y-4">
-                {/* Balcão — fluxo POA puro */}
-                {originalTariffType !== 'ETO' && (
+                {/* Balcão — only for POA tariff and not blocked by international coupon */}
+                {originalTariffType !== 'ETO' && !isIntlCouponActive && (
                   <label
                     onClick={() => {
                       const isBrazilStation = !booking?.stationCountry || booking.stationCountry === 'BR' || (booking?.pickupStation && booking.pickupStation.toUpperCase().startsWith('BR'));
@@ -1893,22 +2159,36 @@ export default function CheckoutPage() {
                   </label>
                 )}
 
-                {/* PIX e Cartão de Crédito — quando for ETO (Pagar Agora) */}
+                {/* Tariff type indicator */}
+
+                {/* PIX e Cartão de Crédito — somente quando for ETO (Pagar Agora) */}
                 {originalTariffType === 'ETO' && (
                   <>
-                <label className={`block border-2 rounded-lg p-5 cursor-pointer flex items-center gap-4 transition-colors ${paymentMethod === "PIX" ? "border-[#008d36] bg-green-50" : "border-gray-200 hover:border-gray-300"}`}>
-                  <input type="radio" checked={paymentMethod === "PIX"} onChange={() => setPaymentMethod("PIX")} className="w-5 h-5 accent-[#008d36]" />
+                <label className={`block border-2 rounded-lg p-5 flex items-center gap-4 transition-colors ${documentType === "PASSPORT" ? "opacity-55 cursor-not-allowed bg-gray-50 border-gray-200" : paymentMethod === "PIX" ? "cursor-pointer border-[#008d36] bg-green-50" : "cursor-pointer border-gray-200 hover:border-gray-300"}`}>
+                  <input
+                    type="radio"
+                    disabled={documentType === "PASSPORT"}
+                    checked={documentType !== "PASSPORT" && paymentMethod === "PIX"}
+                    onChange={() => {
+                      if (documentType !== "PASSPORT") setPaymentMethod("PIX");
+                    }}
+                    className="w-5 h-5 accent-[#008d36]"
+                  />
                   <div className="flex-1 min-w-0">
                     <span className="font-bold text-gray-900 flex flex-wrap items-center gap-2">
                       Pagar Online via PIX
                       <span className="bg-[#1b75bb] text-white text-[10px] px-2 py-0.5 rounded font-bold">RÁPIDO</span>
-                      {checkoutSavings.hasSavings && (
+                      {tariffSwitch.hasPoaOption && checkoutSavings.hasSavings && !isIntlCouponActive && (
                         <span className="bg-emerald-100 text-[#006b29] text-[10px] px-2 py-0.5 rounded-full font-black">
                           Economize {fmtBRL(checkoutSavings.savingsBRL)}
                         </span>
                       )}
                     </span>
-                    <span className="text-xs text-gray-500 block mt-0.5">Aprovação imediata · ✓ Cancelamento Grátis · IOF Zero</span>
+                    <span className="text-xs text-gray-500 block mt-0.5">
+                      {documentType === "PASSPORT"
+                        ? "PIX disponível apenas para portadores de CPF. Para passaporte, utilize Cartão de Crédito."
+                        : "Aprovação imediata · ✓ Cancelamento Grátis · IOF Zero"}
+                    </span>
                   </div>
                 </label>
 
@@ -1919,7 +2199,7 @@ export default function CheckoutPage() {
                     <div className="flex-1 min-w-0">
                       <span className="font-bold text-gray-900 flex flex-wrap items-center gap-2">
                         Pagar Online com Cartão de Crédito
-                        {checkoutSavings.hasSavings && (
+                        {tariffSwitch.hasPoaOption && checkoutSavings.hasSavings && !isIntlCouponActive && (
                           <span className="bg-emerald-100 text-[#006b29] text-[10px] px-2 py-0.5 rounded-full font-black">
                             Economize {fmtBRL(checkoutSavings.savingsBRL)}
                           </span>
@@ -2033,8 +2313,8 @@ export default function CheckoutPage() {
                   )}
                 </div>
 
-                {/* Opção Pagar no balcão (POA) disponível mesmo quando veio pelo card promocional */}
-                {tariffSwitch.hasPoaOption && (
+                {/* Opção Pagar no balcão (POA) disponível mesmo quando veio pelo card promocional (desde que sem cupom internacional) */}
+                {tariffSwitch.hasPoaOption && !isIntlCouponActive && (
                   <label
                     data-testid="checkout-payment-balcao"
                     className={`block border-2 rounded-lg p-5 cursor-pointer flex items-start gap-4 transition-colors ${paymentMethod === "BALCAO" ? "border-amber-500 bg-amber-50/70" : "border-gray-200 hover:border-gray-300"}`}
@@ -2106,7 +2386,7 @@ export default function CheckoutPage() {
                 />
                 <span className="text-sm text-gray-700 group-hover:text-gray-900 transition-colors">
                   Li e aceito os{' '}
-                  <a href={termsAvailable.paisUrl || "/api/terms/pais"} target="_blank" rel="noopener noreferrer" className="text-[#008d36] font-bold underline hover:text-[#006d28]">
+                  <a href={safeTermsHref(termsAvailable.paisUrl, "/api/terms/pais")} target="_blank" rel="noopener noreferrer" className="text-[#008d36] font-bold underline hover:text-[#006d28]">
                     Termos e Condições do País
                   </a>
                   {' '}onde a reserva está sendo realizada
@@ -2126,12 +2406,17 @@ export default function CheckoutPage() {
               <h3 className="text-sm font-bold text-gray-700 flex items-center gap-2">🎟️ Cupom de Desconto</h3>
               {couponResult ? (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between bg-green-100 rounded-lg p-3">
-                    <div>
-                      <p className="text-sm font-bold text-green-700">✅ {couponResult.discountLabel}</p>
-                      <p className="text-xs text-green-600">{couponResult.message}</p>
+                  <div className="flex items-center justify-between bg-green-100 rounded-lg p-3 gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-green-800">🎉 Benefício ativo — Cupom {couponCode.toUpperCase()} ({couponResult.discountLabel})</p>
+                      <p className="text-xs text-green-700">{couponResult.benefitHeadline || couponResult.message}</p>
+                      {activeCouponDiscountBRL > 0 && (
+                        <p className="text-xs font-black text-[#008d36] mt-0.5">
+                          Economia aplicada {isBrazilReservation ? 'nas diárias' : 'no pacote'}: -{fmtBRL(activeCouponDiscountBRL)}
+                        </p>
+                      )}
                     </div>
-                    <button onClick={removeCoupon} className="text-xs text-red-500 font-bold hover:underline">Remover</button>
+                    <button type="button" onClick={removeCoupon} className="text-xs text-red-500 font-bold hover:underline shrink-0">Remover</button>
                   </div>
 
                   {/* Checkbox de aceite obrigatório */}
@@ -2143,7 +2428,11 @@ export default function CheckoutPage() {
                       className="mt-0.5 w-4 h-4 rounded border-gray-300 text-green-600 focus:ring-green-500 accent-green-600"
                     />
                     <span className="text-xs text-gray-700 leading-relaxed">
-                      Declaro que estou ciente que o <strong>desconto concedido pelo cupom</strong> é válido exclusivamente para pagamentos realizados via <strong>cartão de crédito</strong> ou <strong>PIX</strong>. Caso o pagamento seja feito por outro meio, o desconto não será aplicado.
+                      {isBrazilReservation ? (
+                        <>Declaro que estou ciente que o <strong>desconto concedido pelo cupom</strong> incide exclusivamente sobre o <strong>valor das diárias</strong> para pagamento direto no balcão da loja no Brasil, sem incluir extras ou opcionais.</>
+                      ) : (
+                        <>Declaro que estou ciente que o <strong>desconto concedido pelo cupom</strong> é válido exclusivamente para pagamentos pré-pagos (<strong>cartão de crédito</strong> ou <strong>PIX</strong>), aplicado sobre o <strong>valor do pacote selecionado</strong>.</>
+                      )}
                     </span>
                   </label>
                   {!acceptCouponTerms && (
@@ -2165,7 +2454,7 @@ export default function CheckoutPage() {
                     />
                     <button
                       type="button"
-                      onClick={handleValidateCoupon}
+                      onClick={() => handleValidateCoupon()}
                       disabled={couponLoading || !couponCode.trim()}
                       className="bg-[#008d36] hover:bg-[#007a2d] text-white font-bold px-4 py-2.5 rounded-lg text-sm transition-colors disabled:opacity-50"
                     >
@@ -2204,7 +2493,7 @@ export default function CheckoutPage() {
                   Nesta tarifa todos os valores são cobrados no balcão, na retirada (veja o resumo ao lado). Não há valor a pagar on-line — volte e escolha a tarifa de pagamento na retirada.
                 </p>
               )}
-              <button id="checkout-submit" disabled={loading || splitLoading || etoNothingOnline || !acceptTermsReserva || !acceptTermsPais || (couponResult && paymentMethod !== 'BALCAO' && !acceptCouponTerms)} type="submit" className="w-full md:w-auto bg-[#008d36] hover:bg-[#007a2d] text-white font-black py-4 md:py-5 px-8 md:px-10 rounded-lg shadow-lg uppercase tracking-wide text-base md:text-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors touch-target">
+              <button id="checkout-submit" disabled={loading || splitLoading || etoNothingOnline || !acceptTermsReserva || !acceptTermsPais || (couponResult && !tariffSwitch.isSwitchedToPoa && !acceptCouponTerms)} type="submit" className="w-full md:w-auto bg-[#008d36] hover:bg-[#007a2d] text-white font-black py-4 md:py-5 px-8 md:px-10 rounded-lg shadow-lg uppercase tracking-wide text-base md:text-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors touch-target">
                 {loading ? "Processando..." : splitLoading ? "Calculando valores..." : "Finalizar e Reservar Agora"}
               </button>
             </div>
@@ -2426,13 +2715,16 @@ export default function CheckoutPage() {
 
                 const isBalcaoOnly = paymentMethod === 'BALCAO';
                 const vehicleTotalBRL = totalBRL > 0 ? totalBRL : totalRateXRS;
+                const nonSplitCouponBRL = activeCouponDiscountBRL > 0 ? activeCouponDiscountBRL : 0;
 
                 // Valores em BRL
                 const balcaoAmountBRL = isBalcaoOnly
-                  ? (vehicleTotalBRL + extrasVal + equipVal)
+                  ? Math.max(0, vehicleTotalBRL + extrasVal + equipVal - (isBrazilReservation ? nonSplitCouponBRL : 0))
                   : (airportSurchargeBRL + extrasVal + equipVal);
                 const onlineAmountBRL = isBalcaoOnly ? 0 : baseAmountBRL;
                 const totalGeralBRL = onlineAmountBRL + balcaoAmountBRL;
+                const totalDirectSavingsBRL = (nonSplitCouponBRL || 0) + (isBalcaoOnly ? poaPromoSavingsBRL : 0);
+                const originalTotalGeralBRL = totalDirectSavingsBRL > 0 ? totalGeralBRL + totalDirectSavingsBRL : totalGeralBRL;
 
                 // Valores em moeda local
                 const onlineLocal = hasLocal ? onlineAmountBRL / exchangeRate : 0;
@@ -2443,7 +2735,7 @@ export default function CheckoutPage() {
                 if (paymentSplit && !isBalcaoOnly) {
                   return (
                     <div className="space-y-3">
-                      {tariffSwitch.hasPoaOption && checkoutSavings.hasSavings && (
+                      {tariffSwitch.hasPoaOption && checkoutSavings.hasSavings && !isIntlCouponActive && (
                         <div
                           data-testid="summary-savings-badge"
                           className="bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
@@ -2511,6 +2803,43 @@ export default function CheckoutPage() {
 
                 return (
                   <div className="space-y-3.5">
+                    {isBalcaoOnly && (poaPromotion || poaPromoSavingsBRL > 0.01) && (
+                      <div className="bg-rose-50 border border-rose-300 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 shadow-2xs" data-testid="summary-poa-promo-banner">
+                        <div className="min-w-0">
+                          <p className="text-xs font-black text-rose-950">
+                            🏷️ Promoção POA — {poaPromotion?.title || 'Tarifa Contratada'}{' '}
+                            <span className="font-mono text-[10px] bg-[#d6004b] text-white px-1.5 py-0.5 rounded ml-1">
+                              CID {poaPromotion?.contractID || contractID}
+                            </span>
+                          </p>
+                          <p className="text-[11px] text-rose-800 font-medium leading-snug mt-0.5">
+                            {poaPromoSavingsBRL > 0.01
+                              ? `Desconto de ${poaPromoPct > 0 ? `${poaPromoPct}%` : 'tarifa especial'} aplicado no Pagar no Balcão.`
+                              : 'Tarifa promocional aplicada ao contrato no balcão.'}
+                          </p>
+                        </div>
+                        {poaPromoSavingsBRL > 0.01 && (
+                          <span className="text-xs font-black text-[#d6004b] bg-white border border-rose-200 rounded-lg px-2 py-1 shrink-0 whitespace-nowrap">
+                            -{fmtBRL(poaPromoSavingsBRL)}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {nonSplitCouponBRL > 0 && couponResult && (
+                      <div className="bg-emerald-50 border border-emerald-300 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 shadow-2xs" data-testid="summary-coupon-banner">
+                        <div className="min-w-0">
+                          <p className="text-xs font-black text-emerald-900">
+                            🎉 Benefício ativo — Cupom {couponCode.toUpperCase()}
+                          </p>
+                          <p className="text-[11px] text-emerald-800 font-medium leading-snug">
+                            Desconto de {couponResult.appliedPercent}% aplicado {isBrazilReservation ? 'sobre as diárias (Brasil)' : 'sobre o pacote selecionado'}.
+                          </p>
+                        </div>
+                        <span className="text-xs font-black text-[#008d36] bg-white border border-emerald-200 rounded-lg px-2 py-1 shrink-0 whitespace-nowrap">
+                          -{fmtBRL(nonSplitCouponBRL)}
+                        </span>
+                      </div>
+                    )}
                     {/* ── 1. PAGAR ONLINE ── */}
                     <div className="bg-white border-2 border-emerald-500/30 rounded-xl p-4 shadow-2xs">
                       <div className="flex items-start justify-between gap-2 mb-1">
@@ -2692,6 +3021,25 @@ export default function CheckoutPage() {
                           </div>
                         )}
 
+                        {isBalcaoOnly && poaPromoSavingsBRL > 0.01 && (
+                          <div className="flex justify-between items-start gap-2 pt-1.5 border-t border-rose-100 text-[#d6004b] font-bold">
+                            <span className="truncate">
+                              🏷️ Desconto Promoção {poaPromotion?.title ? `(${poaPromotion.title})` : `(CID ${contractID})`}
+                              {poaPromoPct > 0 ? ` · ${poaPromoPct}% OFF` : ''}
+                            </span>
+                            <span className="shrink-0 whitespace-nowrap">
+                              -{hasLocal && poaPromoSavingsLocal > 0 ? fmtLocal(poaPromoSavingsLocal) : fmtBRL(poaPromoSavingsBRL)}
+                            </span>
+                          </div>
+                        )}
+
+                        {isBalcaoOnly && nonSplitCouponBRL > 0 && couponResult && (
+                          <div className="flex justify-between items-start gap-2 pt-1.5 border-t border-emerald-100 text-[#008d36] font-bold">
+                            <span className="truncate">🏷️ Cupom {couponCode.toUpperCase()} ({couponResult.appliedPercent}% {isBrazilReservation ? 'nas diárias' : 'no pacote'})</span>
+                            <span className="shrink-0 whitespace-nowrap">-{fmtBRL(nonSplitCouponBRL)}</span>
+                          </div>
+                        )}
+
                         {balcaoAmountBRL === 0 && (
                           <div className="text-gray-500 text-[11px] italic flex items-center gap-1.5">
                             <span className="text-gray-400 font-bold">-</span>
@@ -2711,12 +3059,22 @@ export default function CheckoutPage() {
                           </span>
                         </div>
                         <div className="text-right shrink-0">
+                          {totalDirectSavingsBRL > 0.01 && (
+                            <span className="text-[11px] font-semibold text-amber-800/70 line-through whitespace-nowrap block">
+                              De {fmtBRL(originalTotalGeralBRL)}
+                            </span>
+                          )}
                           <span className="text-lg sm:text-xl font-black text-amber-950 whitespace-nowrap block">
                             {fmtBRL(totalGeralBRL)}
                           </span>
                           {hasLocal && (
                             <span className="text-xs font-semibold text-amber-800 whitespace-nowrap block mt-0.5">
                               (Aprox. {fmtLocal(totalGeralLocal)})
+                            </span>
+                          )}
+                          {totalDirectSavingsBRL > 0.01 && (
+                            <span className="text-[10px] font-bold text-[#008d36] whitespace-nowrap block mt-0.5">
+                              Você economizou {fmtBRL(totalDirectSavingsBRL)}
                             </span>
                           )}
                         </div>
@@ -2888,6 +3246,8 @@ export default function CheckoutPage() {
           </div>
         </div>
       )}
+
+      <CheckoutSecurityPopup paymentMethod={paymentMethod} pixActive={Boolean(pixQrCode)} />
     </div>
   );
 }

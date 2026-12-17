@@ -12,10 +12,8 @@
  * Só se aplica quando o Step 3 gerou bookingData.paymentSplit (tarifas ETO).
  * POA (pagar no balcão / pré-pago EXO) segue o fluxo antigo.
  */
-import { computePaymentSplit, formatBRL, AMOUNT_TOLERANCE, type PaymentSplit } from '@/lib/europcar/paymentSplit';
+import { computePaymentSplit, formatBRL, AMOUNT_TOLERANCE, round2, type PaymentSplit } from '@/lib/europcar/paymentSplit';
 import { isZeroExcessBooking } from '@/lib/europcar/protectionSummary';
-
-const round2 = (v: number) => Math.round(v * 100) / 100;
 
 export function resolveBookedPaymentSplit(params: {
   bookResNode: any;
@@ -41,6 +39,7 @@ export function resolveBookedPaymentSplit(params: {
           resNumber: params.resNumber,
           isZeroExcess: isZeroExcessBooking(params.bookingData),
           onlineMarkupPercent: fallbackMarkup,
+          coupon: params.bookingData?.coupon?.discountBRL > 0 ? params.bookingData.coupon : undefined,
         });
         if (directSplit) {
           if (params.chargedBRL > 0 && directSplit.online && Math.abs(directSplit.online.subtotalBRL - params.chargedBRL) > AMOUNT_TOLERANCE) {
@@ -65,12 +64,14 @@ export function resolveBookedPaymentSplit(params: {
   });
 
   let bookSplit: PaymentSplit | null = null;
+  const activeCouponOpt = quoteSplit.coupon || (params.bookingData?.coupon?.discountBRL > 0 ? params.bookingData.coupon : undefined);
   try {
     bookSplit = params.bookResNode
       ? computePaymentSplit(params.bookResNode, {
           onlineMarkupPercent: markup,
           resNumber: params.resNumber,
           isZeroExcess: quoteSplit.isZeroExcess,
+          coupon: activeCouponOpt,
         })
       : null;
   } catch (err: any) {

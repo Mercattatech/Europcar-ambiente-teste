@@ -5,9 +5,14 @@ import { isValidXRSDate, isValidXRSTime } from '@/lib/europcar/validate';
 import { escapeXml } from '@/lib/europcar/xmlEscape';
 import { calculateRentalDays } from '@/lib/europcar/rentalDuration';
 import prisma from '@/lib/prisma';
+import { checkAdmin } from '@/lib/checkAdmin';
+import { normalizeDriverDocument } from '@/lib/europcar/driverDocument';
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: Request) {
+  if (!(await checkAdmin())) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
   try {
     const body = await request.json();
     const {
@@ -156,8 +161,14 @@ export async function POST(request: Request) {
         const dLastName = driverData?.lastName || 'Client';
         const dEmail = driverData?.email || '';
         const dPhone = driverData?.telefone || driverData?.phone || '';
-        const dCpf = (driverData?.cpf || driverData?.document || '').replace(/\D/g, '').slice(0, 11);
+        const driverDoc = normalizeDriverDocument(driverData);
         const dCountry = driverData?.paisEmissao || 'BR';
+        const legalIdListXml = driverDoc.xrsDocNumber
+          ? `
+        <legalIdList>
+          <legalId idTy="P" docNumber="${escapeXml(driverDoc.xrsDocNumber)}" country="${escapeXml(dCountry)}"/>
+        </legalIdList>`
+          : '';
 
         // Build licenseList XML if CNH data is available
         let licenseListXml = '';
@@ -192,10 +203,7 @@ export async function POST(request: Request) {
               <phone phoneNumber="${escapeXml(dPhone)}" phoneType="M"/>
             </phones>
           </address>
-        </addressList>
-        <legalIdList>
-          <legalId idTy="P" docNumber="${escapeXml(dCpf)}" country="${escapeXml(dCountry)}"/>
-        </legalIdList>${licenseListXml}
+        </addressList>${legalIdListXml}${licenseListXml}
       </driver>
     </serviceParameters>
   </serviceRequest>

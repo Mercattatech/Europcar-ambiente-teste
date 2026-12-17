@@ -11,11 +11,46 @@ import { getReservationErrorMessage } from '@/lib/cms/reservationErrors';
 import { escapeXml } from '@/lib/europcar/xmlEscape';
 import { registerFailedTransaction } from '@/lib/rejectionService';
 import { buildPricingSnapshot, readEtoMarkupPercent, isEtoContract, type PricingSnapshot } from '@/lib/commissions/pricingSnapshot';
+import { extractXrsNetFromReservationNode, toPrismaXrsNetData, type ExtractedXrsNetResult } from '@/lib/commissions/xrsNetExtractor';
+import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
 import { resolveBookedPaymentSplit } from '@/lib/europcar/paymentSplitBooking';
 import type { PaymentSplit } from '@/lib/europcar/paymentSplit';
 import { getActor, validatePaymentLinkForSale, registerSellerSale } from '@/lib/sellers';
+import { isValidXRSDate, isValidXRSTime, isValidXRSStation, isValidXRSCategory, isBlockedTestEmail, isFakePhone } from '@/lib/europcar/validate';
+import { normalizeDriverDocument, buildCieloCustomer } from '@/lib/europcar/driverDocument';
+import { checkAdmin } from '@/lib/checkAdmin';
+import { parseConsentFromCookieHeader } from '@/lib/tracking/consent';
+import { extractAttributionFromRequest } from '@/lib/tracking/attribution';
+import { signConversionToken } from '@/lib/tracking/eventId';
+import { dispatchReservationOutcome, upsertTrackingAttribution } from '@/lib/tracking/dispatcher';
+import { validateCoupon, type ValidateCouponResult } from '@/lib/coupon/validateCoupon';
+import { applyCoupon } from '@/lib/coupon/applyCoupon';
+import { isZeroExcessBooking } from '@/lib/europcar/protectionSummary';
+import { recordReservationEvent } from '@/lib/reservations/recordReservationEvent';
 
 export const dynamic = 'force-dynamic';
+
+const VALID_PAYMENT_METHODS = new Set(['PIX', 'CREDIT', 'BALCAO', 'VOUCHER']);
+const CLIENT_ORDER_ID_RE = /^ORD\d{10,16}$/;
+const MIN_ONLINE_PAYMENT_CENTS_PROD = 2000; // R$ 20,00 — bloqueia probes de centavos (R$ 0,01 / R$ 1,12) em produção
+
+// Anti-burst rate limit por IP (máx. 5 tentativas de criação de reserva por minuto)
+const reservationIpBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkReservationRateLimit(ip: string): boolean {
+   if (!ip || ip === 'Desconhecido') return true;
+   const now = Date.now();
+   if (reservationIpBuckets.size > 2000) {
+      for (const [k, v] of reservationIpBuckets) if (v.resetAt <= now) reservationIpBuckets.delete(k);
+   }
+   const cur = reservationIpBuckets.get(ip);
+   if (!cur || cur.resetAt <= now) {
+      reservationIpBuckets.set(ip, { count: 1, resetAt: now + 60_000 });
+      return true;
+   }
+   if (cur.count >= 5) return false;
+   cur.count += 1;
+   return true;
+}
 
 export async function POST(request: Request) {
    let customerEmail = '';
@@ -49,19 +84,85 @@ export async function POST(request: Request) {
       }
 
       const forwardedFor = request.headers.get("x-forwarded-for");
-      const ip = forwardedFor ? forwardedFor.split(',')[0] : 'Desconhecido';
+      const ip = (forwardedFor ? forwardedFor.split(',')[0] : 'Desconhecido').trim();
+
+      if (!checkReservationRateLimit(ip)) {
+        console.warn(`[reservas] ⛔ Rate limit atingido para IP ${ip}`);
+        return NextResponse.json({ error: 'Muitas tentativas em sequência. Aguarde 1 minuto e tente novamente.' }, { status: 429 });
+      }
+
+      // Validação estrita do método de pagamento (impede "UNKNOWN" ou gravação sem fluxo válido)
+      const rawMethod = String(paymentData?.method || '').trim().toUpperCase();
+      if (!VALID_PAYMENT_METHODS.has(rawMethod)) {
+        return NextResponse.json({ error: 'Método de pagamento inválido.' }, { status: 400 });
+      }
+      if (rawMethod === 'VOUCHER' && !sellerActor?.isAdmin) {
+        return NextResponse.json({ error: 'Emissão por voucher restrita a administradores.' }, { status: 403 });
+      }
+      paymentData.method = rawMethod;
+
+      // Validação estrita de estação, categoria, datas, rateId e dados mínimos do condutor
+      const reqCar = bookingData?.car || {};
+      const reqCategory = String(reqCar.carCategoryCode || reqCar.category || bookingData?.carCategory || '').trim().toUpperCase();
+      const reqPickupStation = String(bookingData?.pickupStation || bookingData?.pickupLocation || '').trim().toUpperCase();
+      const reqReturnStation = String(bookingData?.returnStation || bookingData?.returnLocation || reqPickupStation).trim().toUpperCase();
+      const reqPickupDate = String(bookingData?.pickupDate || '').trim();
+      const reqReturnDate = String(bookingData?.returnDate || '').trim();
+      const reqPickupTime = String(bookingData?.pickupTime || '1000').trim();
+      const reqReturnTime = String(bookingData?.returnTime || '1000').trim();
+      const reqRateId = String(reqCar.rateId || reqCar.$?.rateId || bookingData?.rateId || '').trim();
+
+      if (!isValidXRSStation(reqPickupStation) || !isValidXRSStation(reqReturnStation)) {
+        return NextResponse.json({ error: 'Código de estação inválido.' }, { status: 400 });
+      }
+      if (!isValidXRSCategory(reqCategory) || !reqRateId) {
+        return NextResponse.json({ error: 'Categoria do veículo ou tarifa (rateId) inválida.' }, { status: 400 });
+      }
+      if (!isValidXRSDate(reqPickupDate) || !isValidXRSDate(reqReturnDate) || !isValidXRSTime(reqPickupTime) || !isValidXRSTime(reqReturnTime)) {
+        return NextResponse.json({ error: 'Datas ou horários de locação inválidos.' }, { status: 400 });
+      }
+      if (!customerData?.nome?.trim() || !customerData?.sobrenome?.trim() || !String(customerData?.email || '').includes('@')) {
+        return NextResponse.json({ error: 'Nome, sobrenome e e-mail válido do condutor são obrigatórios.' }, { status: 400 });
+      }
+      if (isBlockedTestEmail(customerData.email)) {
+        console.warn(`[reservas] ⛔ E-mail de teste/descartável bloqueado: "${customerData.email}" | IP: ${ip}`);
+        return NextResponse.json({ error: 'Por favor, informe um endereço de e-mail válido (domínios de teste ou temporários não são aceitos).' }, { status: 400 });
+      }
+      if (customerData?.telefone && isFakePhone(customerData.telefone)) {
+        console.warn(`[reservas] ⛔ Telefone fictício bloqueado: "${customerData.telefone}" | IP: ${ip}`);
+        return NextResponse.json({ error: 'Por favor, informe um número de telefone válido com DDD.' }, { status: 400 });
+      }
+
+      const rawAmountCents = Number(paymentData?.amountInCents);
+      if (!Number.isFinite(rawAmountCents) || Math.round(rawAmountCents) <= 0) {
+        return NextResponse.json({ error: 'Valor da reserva inválido (não pode ser R$ 0,00).' }, { status: 400 });
+      }
+      paymentData.amountInCents = Math.round(rawAmountCents);
+
       const session = await getServerSession(authOptions);
       const username = session?.user?.name || session?.user?.email || 'Visitante/Deslogado';
       const logOrigem = `Usuário: ${username} | IP: ${ip}`;
 
       // Cartão de crédito autentica o 3DS no cliente ANTES de chamar esta rota, usando um
-      // MerchantOrderId próprio (bpmpi_ordernumber). Reaproveita o mesmo valor na cobrança
-      // Cielo — se vierem diferentes, o banco emissor pode recusar por inconsistência entre
-      // a autenticação e a venda. Sanitiza para não injetar valor arbitrário no payload Cielo/XRS.
-      const clientOrderId = typeof paymentData?.merchantOrderId === 'string'
-        ? paymentData.merchantOrderId.replace(/[^A-Za-z0-9]/g, '').slice(0, 40)
-        : '';
-      const merchantOrderId = clientOrderId || ("ORD" + Date.now());
+      // MerchantOrderId próprio (bpmpi_ordernumber). Exige formato oficial ^ORD\d{10,16}$ e
+      // bloqueia replay/tampering case-insensitive (ex.: "ord...", "0ORD...", "ORDPROBE...").
+      let merchantOrderId = "ORD" + Date.now();
+      if (paymentData?.merchantOrderId !== undefined && paymentData?.merchantOrderId !== null && String(paymentData.merchantOrderId).trim() !== '') {
+        const rawClientOrderId = String(paymentData.merchantOrderId).trim();
+        if (!CLIENT_ORDER_ID_RE.test(rawClientOrderId)) {
+          console.warn(`[reservas] ⛔ MerchantOrderId fora do padrão bloqueado: "${rawClientOrderId}" | IP: ${ip}`);
+          return NextResponse.json({ error: 'Identificador de pedido (OrderId) inválido.' }, { status: 400 });
+        }
+        const existingOrder = await prisma.localReservation.findFirst({
+          where: { merchantOrderId: { equals: rawClientOrderId, mode: 'insensitive' } },
+          select: { id: true },
+        });
+        if (existingOrder) {
+          console.warn(`[reservas] ⛔ Replay de MerchantOrderId bloqueado: "${rawClientOrderId}" | IP: ${ip}`);
+          return NextResponse.json({ error: 'Este pedido já foi processado. Atualize a página para gerar um novo pedido.' }, { status: 409 });
+        }
+        merchantOrderId = rawClientOrderId;
+      }
       
       try {
         cieloConfig = await prisma.cieloConfig.findFirst();
@@ -158,13 +259,77 @@ export async function POST(request: Request) {
         }
       }
 
+      // Validação server-side do cupom antes de qualquer cobrança na Cielo ou reserva no XRS
+      let verifiedCoupon: ValidateCouponResult | null = null;
+      let verifiedCouponData = couponData;
+      const couponBaseBRL =
+        Number(couponData?.baseRateBRL) ||
+        Number(bookingData?.coupon?.baseRateNetBRL) ||
+        Number(bookingData?.car?.standardBaseNetBRL) ||
+        Number(bookingData?.car?.totalRateEstimateInBookingCurrency) ||
+        Number(bookingData?.car?.totalRateEstimate) ||
+        ((Number(paymentData?.amountInCents) || 0) / 100) ||
+        0;
+      const couponMarkupPct = Number(
+        bookingData?.etoMarginPercent ??
+        bookingData?.paymentSplit?.onlineMarkupPercent ??
+        couponData?.appliedMarkupBefore ??
+        bookingData?.coupon?.appliedMarkupBefore ??
+        0
+      );
+      const isPremiumTariffForCoupon = isZeroExcessBooking(bookingData);
+      if (couponData?.code) {
+        verifiedCoupon = await validateCoupon({
+          code: String(couponData.code).toUpperCase().trim(),
+          customerEmail: customerData?.email,
+          orderValue: couponBaseBRL,
+          carCategory: checkCategory,
+          stationCountry: bookingData?.stationCountry,
+          pickupStation: checkPickupStation,
+          baseRateBRL: couponBaseBRL,
+          appliedMarkupPercent: couponMarkupPct,
+          isPremiumTariff: isPremiumTariffForCoupon,
+        });
+        if (!verifiedCoupon.valid || !verifiedCoupon.eligible) {
+          return NextResponse.json(
+            { error: verifiedCoupon.benefitHeadline || verifiedCoupon.message || 'Cupom inválido ou não elegível para esta reserva.' },
+            { status: 400 }
+          );
+        }
+        if (verifiedCoupon.scope === 'INTERNATIONAL' && paymentData.method === 'BALCAO') {
+          return NextResponse.json(
+            { error: 'Cupons internacionais são válidos apenas para pagamento pré-pago online.' },
+            { status: 400 }
+          );
+        }
+        verifiedCouponData = {
+          ...couponData,
+          code: String(couponData.code).toUpperCase().trim(),
+          scope: verifiedCoupon.scope,
+          appliedPercent: verifiedCoupon.appliedPercent,
+          discountBRL: verifiedCoupon.discountAmount || Number(couponData?.discountBRL) || 0,
+          discountLocal: verifiedCoupon.discountLocal || Number(couponData?.discountLocal) || 0,
+          baseRateBRL: couponBaseBRL,
+          effectiveMarkupAfter: verifiedCoupon.effectiveMarkupAfter,
+          isPremiumTariff: isPremiumTariffForCoupon,
+          discountLabel: verifiedCoupon.discountLabel || couponData?.discountLabel,
+        };
+      }
+
       // 1. Iniciar transação CIELO baseada no paymentData.method
       let cieloLog = "Não enviou para Cielo";
       let pixData: any = null;
+      let cieloPaymentStatus: number | null = null;
 
       // CRITICAL: força coerção explícita de boolean para isSandbox
       // Evita bugs onde raw SQL retorna tipo inesperado ou migration não rodou
       isSandboxMode = cieloConfig?.isSandbox === true;
+
+      // Em produção, bloqueia probes de centavos (R$ 0,01 / R$ 1,12) em pagamentos online
+      if ((paymentData.method === 'PIX' || paymentData.method === 'CREDIT') && !isSandboxMode && paymentData.amountInCents < MIN_ONLINE_PAYMENT_CENTS_PROD) {
+        console.warn(`[reservas] ⛔ Valor online abaixo do piso bloqueado em produção: ${paymentData.amountInCents} centavos | IP: ${ip}`);
+        return NextResponse.json({ error: 'Valor da transação abaixo do mínimo permitido.' }, { status: 400 });
+      }
       
       const CIELO_API_URL = isSandboxMode
           ? "https://apisandbox.cieloecommerce.cielo.com.br/1/sales/"
@@ -194,13 +359,17 @@ export async function POST(request: Request) {
       // (declarado fora do try para ser visível no catch — auto-void em caso de falha XRS)
 
       if (paymentData.method === 'PIX') {
+         const cieloPixCustomer = buildCieloCustomer(customerData, 'PIX');
+         if (cieloPixCustomer.error) {
+             return NextResponse.json({ error: cieloPixCustomer.error }, { status: 400 });
+         }
          const pixPayload = {
              "MerchantOrderId": merchantOrderId,
              // Campos de identificação do lojista — obrigatórios para 3DS 2.2 (Erros 605/606/607)
              ...(establishmentCode && { "EstablishmentCode": establishmentCode }),
              ...(merchantName      && { "MerchantName":      merchantName }),
              "MerchantCategoryCode": mcc,
-             "Customer": { "Name": customerData.nome + " " + customerData.sobrenome, "Identity": customerData.cpf },
+             "Customer": cieloPixCustomer.customer,
              "Payment": { "Type": "Pix", "Amount": paymentData.amountInCents }
          };
 
@@ -279,6 +448,7 @@ export async function POST(request: Request) {
          }
 
          cieloLog = "Sucesso PIX Cielo.";
+         cieloPaymentStatus = Number(cieloResponseJson.Payment.Status ?? 12);
          pixData = {
             qrCodeBase64: cieloResponseJson.Payment.QrCodeBase64Image,
             qrCodeString: cieloResponseJson.Payment.QrCodeString,
@@ -357,13 +527,14 @@ export async function POST(request: Request) {
              console.warn(`[Cielo] Cartão ${cardMasked} | SEM 3DS — processando sem Liability Shift`);
          }
 
+         const cieloCreditCustomer = buildCieloCustomer(customerData, 'CREDIT');
          const cieloPayload = {
              "MerchantOrderId": merchantOrderId,
              // Campos de identificação do lojista — obrigatórios para 3DS 2.2 (Erros 605/606/607)
              ...(establishmentCode && { "EstablishmentCode": establishmentCode }),
              ...(merchantName      && { "MerchantName":      merchantName }),
              "MerchantCategoryCode": mcc,
-             "Customer": { "Name": customerData.nome + " " + customerData.sobrenome, "Identity": customerData.cpf.replace(/\D/g, '') },
+             "Customer": cieloCreditCustomer.customer,
              "Payment": cieloPaymentNode
          };
 
@@ -460,6 +631,7 @@ export async function POST(request: Request) {
          }
 
          cieloLog = "Sucesso Cartão Cielo: " + cieloResponseJson.Payment.ReturnMessage;
+         cieloPaymentStatus = Number(cieloResponseJson.Payment.Status ?? 2);
          paymentApproved = true;
          // Cartão cobrado agora pela Cielo (Capture:true) → XRS recebe prepaidMode="PP".
          capturedCreditCard = { number: cardNumClean, holderName: paymentData.creditCard.name, validity: validityFormatted, cardIssuer, captured: true };
@@ -477,6 +649,7 @@ export async function POST(request: Request) {
       let xrsWarnings: any[] = [];
       // NET (API) + markup aplicado, gravado na reserva para o relatório de comissões
       let pricingSnapshot: PricingSnapshot | null = null;
+      let xrsNetExtracted: ExtractedXrsNetResult | null = null;
       // Regra on-line (ba) × balcão confirmada com o XML da reserva (só tarifas com paymentSplit — ETO)
       let paymentSplit: PaymentSplit | null = null;
       if (paymentApproved) {
@@ -698,6 +871,13 @@ export async function POST(request: Request) {
               console.warn(`[reservas] Falha ao registrar NET/markup de ${resNumber}:`, snapErr?.message);
             }
 
+            // Snapshot imutável XRS NET oficial (xrsBasePrice / totalRateEstimate / câmbio / breakdown completo)
+            try {
+              xrsNetExtracted = extractXrsNetFromReservationNode(bookResNode, 'BOOK_XRS');
+            } catch (xrsNetErr: any) {
+              console.warn(`[reservas] Falha ao extrair xrsNet de ${resNumber}:`, xrsNetErr?.message);
+            }
+
             // Para BALCÃO (POA): o valor total registrado deve ser exatamente
             // a tarifa confirmada pelo Greenway + opcionais selecionados
             if (paymentData.method === 'BALCAO') {
@@ -727,8 +907,14 @@ export async function POST(request: Request) {
                 ? xrsTotalRateBRL
                 : (xrsTotalRateBRL + extrasSumBRL);
 
-              paymentData.amountInCents = Math.round(fullBalcaoBRL * 100);
-              console.log(`[reservas] 💰 Valor Balcão sincronizado com cotação real do GW: R$ ${fullBalcaoBRL.toFixed(2)} (${paymentData.amountInCents} centavos)`);
+              const poaDiscountBRL =
+                verifiedCoupon?.eligible && verifiedCoupon.scope === 'NATIONAL' && verifiedCoupon.discountAmount > 0
+                  ? verifiedCoupon.discountAmount
+                  : 0;
+              const finalBalcaoBRL = Math.max(0, Math.round((fullBalcaoBRL - poaDiscountBRL) * 100) / 100);
+
+              paymentData.amountInCents = Math.round(finalBalcaoBRL * 100);
+              console.log(`[reservas] 💰 Valor Balcão sincronizado com cotação real do GW: R$ ${finalBalcaoBRL.toFixed(2)} (${paymentData.amountInCents} centavos)`);
             }
           }
         }
@@ -754,8 +940,14 @@ export async function POST(request: Request) {
             const dLastName = customerData.sobrenome.trim();
             const dEmail = customerData.email.trim();
             const dPhone = customerData.telefone || '';
-            const dCpf = customerData.cpf.replace(/\D/g, '').slice(0, 11);
-            const dCountry = customerData.paisEmissao || bookingData?.country || 'BR';
+            const driverDoc = normalizeDriverDocument(customerData);
+            const dCountry = customerData.paisEmissao || bookingData?.driverCountry || bookingData?.country || 'BR';
+            const legalIdListXml = driverDoc.xrsDocNumber
+              ? `
+        <legalIdList>
+          <legalId idTy="P" docNumber="${escapeXml(driverDoc.xrsDocNumber)}" country="${escapeXml(dCountry)}"/>
+        </legalIdList>`
+              : '';
 
             // Build licenseList XML if CNH data is available
             let licenseListXml = '';
@@ -790,10 +982,7 @@ export async function POST(request: Request) {
               <phone phoneNumber="${escapeXml(dPhone)}" phoneType="M"/>
             </phones>
           </address>
-        </addressList>
-        <legalIdList>
-          <legalId idTy="P" docNumber="${escapeXml(dCpf)}" country="${escapeXml(dCountry)}"/>
-        </legalIdList>${licenseListXml}
+        </addressList>${legalIdListXml}${licenseListXml}
       </driver>
     </serviceParameters>
   </serviceRequest>
@@ -886,7 +1075,16 @@ export async function POST(request: Request) {
 
       }
 
-      // 3. Salvar no Banco de Dados local
+      // 3. Salvar no Banco de Dados local (somente se houve resNumber real do XRS ou QR Code PIX válido)
+      if (!paymentApproved && paymentData.method !== 'PIX') {
+        throw new Error('Pagamento não aprovado para prosseguir com a reserva.');
+      }
+      if (paymentData.method !== 'PIX' && !resNumber) {
+        throw new Error('Reserva não confirmada pelo sistema Europcar XRS.');
+      }
+      if (paymentData.method === 'PIX' && !pixData?.qrCodeString) {
+        throw new Error('QR Code PIX não gerado pela operadora.');
+      }
       const { creditCard: _cc, cvv: _cvv, cardNumber: _cn, ...safeCustomerData } = customerData as any;
       const cardLastFour = paymentData.creditCard?.number
         ? '**** **** **** ' + String(paymentData.creditCard.number.replace(/\D/g, '')).slice(-4)
@@ -895,6 +1093,7 @@ export async function POST(request: Request) {
       let finalResNumber = resNumber;
       let finalMerchantOrderId = merchantOrderId;
       try {
+        await ensureXrsNetColumns().catch(() => {});
         const localRes = await prisma.localReservation.create({
            data: {
               resNumber: resNumber,
@@ -902,6 +1101,7 @@ export async function POST(request: Request) {
               amountInCents: paymentData.amountInCents || 0,
               status: paymentData.method === 'PIX' ? 'PENDING_PIX' : (isOnRequest ? 'ON_REQUEST' : (paymentData.method === 'BALCAO' ? 'CONFIRMED_NON_PREPAID' : 'CONFIRMED_PREPAID')),
               operationalStatus: xrsStatusCode || (isOnRequest ? 'R' : 'S'),
+              ...(xrsNetExtracted ? toPrismaXrsNetData(xrsNetExtracted) : {}),
               customerData: JSON.stringify({
                 ...safeCustomerData,      // sem creditCard, cvv, cardNumber
                 booking: bookingData,
@@ -912,12 +1112,14 @@ export async function POST(request: Request) {
                 // NÃO afeta lógica de cobrança (estrutura de pagamento inalterada)
                 paymentMethod: paymentData.method,  // 'PIX' | 'CREDIT' | 'BALCAO' | 'VOUCHER'
                 cieloPaymentId: pixData?.paymentId || cieloPaymentId || null,
+                cieloPaymentStatus,
+                isSandbox: isSandboxMode,
                 systemLogOrigem: logOrigem,
                 ...(cardLastFour && { cardLastFour }), // apenas **** **** **** 1234
                 // Split de pagamento XRS (payerList) — auditoria do que foi cobrado online
                 ...(bookingData?.payerSplit && { payerSplit: bookingData.payerSplit }),
                 // Cupom de desconto aplicado
-                ...(couponData && { couponData }),
+                ...(verifiedCouponData && { couponData: verifiedCouponData }),
                 ...(() => {
                   const effectiveSellerId = sellerLink ? sellerLink.sellerId : (sellerActor?.isSeller ? sellerActor.id : null);
                   return effectiveSellerId
@@ -937,8 +1139,51 @@ export async function POST(request: Request) {
         });
         finalResNumber = localRes.resNumber;
         finalMerchantOrderId = localRes.merchantOrderId;
+
+        recordReservationEvent({
+          reservation: localRes,
+          eventType: paymentData.method === 'PIX' ? 'PIX_GERADO' : 'EMITIDA',
+          source: 'CHECKOUT',
+          newStatus: localRes.status,
+          newOpStatus: localRes.operationalStatus,
+          eventKey: `emit:${localRes.id}`,
+          reason: paymentData.method === 'PIX' ? 'Reserva iniciada com PIX pendente' : 'Reserva emitida no checkout',
+        }).catch(() => {});
+
          // Vincula a venda ao vendedor (link do cliente ou venda direta do vendedor logado)
          await registerSellerSale({ link: sellerLink, actor: sellerActor, resNumber: localRes.resNumber, merchantOrderId: localRes.merchantOrderId, paymentMethod: paymentData.method, amountInCents: paymentData.amountInCents || 0, bookingData, customerData });
+
+         // Registra uso do cupom e auditoria após reserva salva
+         if (verifiedCoupon?.eligible && verifiedCouponData?.code) {
+           try {
+             const paidOrTotalOrderValue = Math.max(
+               couponBaseBRL,
+               (Number(paymentData?.amountInCents) || 0) / 100
+             );
+             const applyResult = await applyCoupon({
+               code: verifiedCouponData.code,
+               customerEmail: customerData?.email || '',
+               customerName: `${customerData?.nome || ''} ${customerData?.sobrenome || ''}`.trim() || undefined,
+               reservationId: localRes.id,
+               resNumber: localRes.resNumber || undefined,
+               orderValue: paidOrTotalOrderValue,
+               carCategory: checkCategory,
+               scope: verifiedCoupon.scope,
+               stationCountry: bookingData?.stationCountry,
+               pickupStation: checkPickupStation,
+               baseRateBRL: couponBaseBRL,
+               appliedMarkupPercent: couponMarkupPct,
+               isPremiumTariff: isPremiumTariffForCoupon,
+               discountAmountOverride: Number(verifiedCouponData.discountBRL) || verifiedCoupon.discountAmount,
+               skipRevalidation: true,
+             });
+             console.log(
+               `[reservas] 🎟️ applyCoupon(${verifiedCouponData.code}, res=${localRes.resNumber}): usageId=${applyResult.usageId || 'none'} commissionId=${applyResult.commissionId || 'none'} err=${applyResult.errorCode || 'none'}`
+             );
+           } catch (couponLogErr: any) {
+             console.warn('[reservas] Falha ao registrar uso do cupom (reserva mantida):', couponLogErr?.message);
+           }
+         }
       } catch (dbSaveErr: any) {
         // DB save failed — for BALCÃO, we still confirm with local ID
         // PIX/CREDIT would already have been charged, so log and continue
@@ -961,6 +1206,7 @@ export async function POST(request: Request) {
             xrsInsurances: Array.isArray(xrsInsurances) ? xrsInsurances : [],
             xrsEquipment: Array.isArray(xrsEquipment) ? xrsEquipment : [],
             paymentMethod: paymentData.method,
+            ...(verifiedCouponData && { couponData: verifiedCouponData }),
             ...(paymentSplit && { paymentSplit }),
           };
 
@@ -995,7 +1241,7 @@ export async function POST(request: Request) {
               SOBRENOME: customerData.sobrenome || '',
               NUMERO_RESERVA: finalResNumber || '',
               TELEFONE_CLIENTE: customerData.telefone || '',
-              CARRO: bookingData.car?.carCategoryName || bookingData.car?.name || '',
+              CARRO: bookingData.car?.carCategorySample || bookingData.selectedCarName || bookingData.car?.carCategoryName || bookingData.car?.name || '',
               DATA_RETIRADA: bookingData.pickupDate || '',
               DATA_DEVOLUCAO: bookingData.returnDate || '',
               LOCAL_RETIRADA: bookingData.pickupStation || '',
@@ -1022,6 +1268,64 @@ export async function POST(request: Request) {
         });
       }
 
+      // 6. Infraestrutura Enterprise de Tracking & Atribuição (100% fail-safe / não bloqueante)
+      let conversionToken: string | undefined;
+      try {
+        const reqConsent = parseConsentFromCookieHeader(request.headers.get('cookie'));
+        const reqAttribution = extractAttributionFromRequest(request.headers, customerData?.trackingAttribution || null);
+        const sessionIdForAttr = customerData?.journeySessionId || null;
+
+        if (sessionIdForAttr) {
+          await upsertTrackingAttribution({
+            sessionId: sessionIdForAttr,
+            merchantOrderId: finalMerchantOrderId,
+            resNumber: finalResNumber || null,
+            attribution: reqAttribution,
+            consent: reqConsent,
+          });
+        }
+
+        if (finalResNumber && paymentData.method !== 'PIX') {
+          conversionToken = signConversionToken({
+            resNumber: finalResNumber,
+            merchantOrderId: finalMerchantOrderId,
+          });
+
+          await dispatchReservationOutcome({
+            resNumber: finalResNumber,
+            merchantOrderId: finalMerchantOrderId,
+            sessionId: sessionIdForAttr,
+            paymentMethod: paymentData.method,
+            cieloPaymentStatus,
+            reservationStatus: isOnRequest ? 'ON_REQUEST' : (paymentData.method === 'BALCAO' ? 'CONFIRMED_NON_PREPAID' : 'CONFIRMED_PREPAID'),
+            operationalStatus: xrsStatusCode || (isOnRequest ? 'R' : 'S'),
+            amountInCents: paymentData.amountInCents || 0,
+            isSandbox: isSandboxMode,
+            bookingData,
+            customerData: {
+              ...customerData,
+              trackingConsent: reqConsent,
+              trackingAttribution: reqAttribution,
+            },
+            paymentSplit,
+            consent: reqConsent,
+            attribution: reqAttribution,
+            clientIpAddress: ip !== 'Desconhecido' ? ip : undefined,
+            clientUserAgent: request.headers.get('user-agent') || undefined,
+          });
+        } else if (paymentData.method === 'PIX' && sessionIdForAttr) {
+          // Persistimos consentimento/atribuição dentro do customerData? Não altera o fluxo — usamos TrackingAttribution por merchantOrderId
+          await upsertTrackingAttribution({
+            sessionId: sessionIdForAttr,
+            merchantOrderId: finalMerchantOrderId,
+            attribution: reqAttribution,
+            consent: reqConsent,
+          });
+        }
+      } catch (trackErr: any) {
+        console.warn('[reservas] Erro isolado de tracking (reserva preservada):', trackErr?.message);
+      }
+
       return NextResponse.json({
          success: true,
          resNumber: finalResNumber,
@@ -1030,6 +1334,7 @@ export async function POST(request: Request) {
          onRequest: isOnRequest,
          onRequestItems,
          accountCreated,
+         ...(conversionToken && { conversionToken }),
          ...(paymentSplit && { paymentSplit }),
          cieloLog: `${cieloLog} | ${logOrigem}`
       });
@@ -1078,6 +1383,9 @@ export async function POST(request: Request) {
 }
 
 export async function GET(request: Request) {
+  if (!(await checkAdmin())) {
+     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
   const { searchParams } = new URL(request.url);
   const resNumber = searchParams.get('resNumber');
 

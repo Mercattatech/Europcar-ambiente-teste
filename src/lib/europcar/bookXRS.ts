@@ -3,7 +3,9 @@ import { buildReservationPaymentAttrs, buildCreateVoucherXml, CID_TO_BA } from '
 import { escapeXml } from '@/lib/europcar/xmlEscape';
 import { parsePayerList } from '@/lib/europcar/parsePayerList';
 import { buildPricingSnapshot, readEtoMarkupPercent, isEtoContract, type PricingSnapshot } from '@/lib/commissions/pricingSnapshot';
+import { extractXrsNetFromReservationNode, toPrismaXrsNetData } from '@/lib/commissions/xrsNetExtractor';
 import { resolveBookedPaymentSplit } from '@/lib/europcar/paymentSplitBooking';
+import { normalizeDriverDocument } from '@/lib/europcar/driverDocument';
 
 export interface BookXRSParams {
   bookingData: any;
@@ -193,6 +195,13 @@ export async function executeXRSBooking({ bookingData, customerData, paymentData
   }
 
   let pricingSnapshot: PricingSnapshot | null = null;
+  let xrsNetData: ReturnType<typeof toPrismaXrsNetData> | null = null;
+  try {
+    const extracted = extractXrsNetFromReservationNode(bookResNode, 'BOOK_XRS');
+    if (extracted) xrsNetData = toPrismaXrsNetData(extracted);
+  } catch (xrsNetErr: any) {
+    console.warn(`[xrsBook] Falha ao extrair xrsNet de ${resNumber}:`, xrsNetErr?.message);
+  }
   if (quoteNode) {
     const xrsTotalRateBRL = parseFloat(quoteNode.totalRateEstimateInBookingCurrency || quoteNode.totalRateEstimate || '0');
     const xrsTotalRateOrig = parseFloat(quoteNode.totalRateEstimate || '0');
@@ -256,8 +265,14 @@ export async function executeXRSBooking({ bookingData, customerData, paymentData
       const dLastName = customerData.sobrenome.trim();
       const dEmail = customerData.email.trim();
       const dPhone = customerData.telefone || '';
-      const dCpf = (customerData.cpf || '').replace(/\D/g, '').slice(0, 11);
-      const dCountry = customerData.paisEmissao || bookingData?.country || 'BR';
+      const driverDoc = normalizeDriverDocument(customerData);
+      const dCountry = customerData.paisEmissao || bookingData?.driverCountry || bookingData?.country || 'BR';
+      const legalIdListXml = driverDoc.xrsDocNumber
+        ? `
+    <legalIdList>
+      <legalId idTy="P" docNumber="${escapeXml(driverDoc.xrsDocNumber)}" country="${escapeXml(dCountry)}"/>
+    </legalIdList>`
+        : '';
 
       let licenseListXml = '';
       if (customerData.cnhNumero || customerData.cnhValidade) {
@@ -291,10 +306,7 @@ export async function executeXRSBooking({ bookingData, customerData, paymentData
           <phone phoneNumber="${escapeXml(dPhone)}" phoneType="M"/>
         </phones>
       </address>
-    </addressList>
-    <legalIdList>
-      <legalId idTy="P" docNumber="${escapeXml(dCpf)}" country="${escapeXml(dCountry)}"/>
-    </legalIdList>${licenseListXml}
+    </addressList>${legalIdListXml}${licenseListXml}
   </driver>
 </serviceParameters>
 </serviceRequest>
@@ -383,5 +395,6 @@ export async function executeXRSBooking({ bookingData, customerData, paymentData
     } : undefined,
     warnings: xrsWarnings,
     pricingSnapshot,
+    xrsNetData,
   };
 }

@@ -3,6 +3,9 @@ import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/authOptions';
 import prisma from '@/lib/prisma';
 import { executeXRSBooking } from '@/lib/europcar/bookXRS';
+import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
+import { requireStepUp2FA } from '@/lib/security/twoFactor';
+import { recordReservationEvent } from '@/lib/reservations/recordReservationEvent';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,14 +23,11 @@ export const dynamic = 'force-dynamic';
  */
 export async function POST(request: Request) {
   try {
-    // -- Autenticacao: apenas admins podem reenviar ao XRS --
+    const stepUpErr = await requireStepUp2FA(request, 'RESERVATIONS_WRITE', 'Reenvio manual de reserva ao XRS');
+    if (stepUpErr) return stepUpErr;
     const session = await getServerSession(authOptions);
-    if (!session?.user) {
+    if (!session?.user?.email) {
       return NextResponse.json({ error: 'Nao autenticado.' }, { status: 401 });
-    }
-    const userRole = String((session.user as any).role || '').toUpperCase();
-    if (userRole !== 'ADMIN' && userRole !== 'VENDEDOR_ADMIN') {
-      return NextResponse.json({ error: 'Acesso negado. Apenas administradores.' }, { status: 403 });
     }
 
     const body = await request.json();
@@ -91,6 +91,7 @@ export async function POST(request: Request) {
     let europcarResNumber: string | null = null;
     let isOnRequest = false;
     let onRequestItems: any[] = [];
+    let xrsNetData: any = null;
 
     try {
       const result = await executeXRSBooking({
@@ -107,6 +108,7 @@ export async function POST(request: Request) {
       europcarResNumber = result.resNumber;
       isOnRequest = result.isOnRequest;
       onRequestItems = result.onRequestItems || [];
+      xrsNetData = result.xrsNetData || null;
     } catch (xrsErr: any) {
       console.error(`[reenviar-xrs] Erro ao chamar executeXRSBooking:`, xrsErr.message);
       return NextResponse.json({
@@ -139,14 +141,27 @@ export async function POST(request: Request) {
       };
     } catch (_) { /* mantém parsedData original */ }
 
-    await prisma.localReservation.update({
+    await ensureXrsNetColumns().catch(() => {});
+    const updatedRes = await prisma.localReservation.update({
       where: { id: reservaLocal.id },
       data: {
         resNumber: europcarResNumber,
         status: newStatus,
         customerData: JSON.stringify(updatedCustomerData),
+        ...(xrsNetData || {}),
       },
     });
+
+    recordReservationEvent({
+      reservation: updatedRes,
+      eventType: 'EMITIDA',
+      source: 'REENVIAR_XRS',
+      previousStatus: reservaLocal.status,
+      newStatus: updatedRes.status,
+      previousOpStatus: reservaLocal.operationalStatus,
+      newOpStatus: updatedRes.operationalStatus,
+      reason: `Reenvio ao XRS via painel admin (${session.user.email})`,
+    }).catch(() => {});
 
     console.log(`[reenviar-xrs] Sucesso: resNumber ${europcarResNumber} (${isOnRequest ? 'ON REQUEST' : 'CONFIRMADO'}) | Reserva ID: ${reservaLocal.id}`);
 

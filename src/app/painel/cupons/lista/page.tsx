@@ -18,21 +18,35 @@ const fmtBRL = (v: number) => `R$ ${v.toFixed(2).replace(".", ",")}`;
 export default function ListaCupons() {
   const [coupons, setCoupons] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [typeFilter, setTypeFilter] = useState("ALL");
 
   const fetchCoupons = async () => {
     setLoading(true);
+    setError("");
     const params = new URLSearchParams();
     if (search) params.set("search", search);
     if (statusFilter !== "ALL") params.set("status", statusFilter);
     if (typeFilter !== "ALL") params.set("couponType", typeFilter);
 
-    const res = await fetch(`/api/coupons?${params}`);
-    const data = await res.json();
-    setCoupons(Array.isArray(data) ? data : []);
-    setLoading(false);
+    try {
+      const res = await fetch(`/api/coupons?${params}`, { cache: "no-store" });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        setError(errData?.error || `Erro ao carregar cupons (HTTP ${res.status}).`);
+        setCoupons([]);
+        return;
+      }
+      const data = await res.json();
+      setCoupons(Array.isArray(data) ? data : []);
+    } catch {
+      setError("Erro de conexão ao carregar cupons.");
+      setCoupons([]);
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => { fetchCoupons(); }, [statusFilter, typeFilter]);
@@ -43,23 +57,35 @@ export default function ListaCupons() {
     const statusMap: Record<string, string> = {
       activate: "ACTIVE", pause: "PAUSED", close: "CLOSED",
     };
-    if (action === "delete") {
-      if (!confirm("Tem certeza que deseja encerrar este cupom?")) return;
-      await fetch(`/api/coupons/${id}`, { method: "DELETE" });
-    } else if (action === "duplicate") {
-      const coupon = coupons.find(c => c.id === id);
-      if (!coupon) return;
-      await fetch("/api/coupons", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...coupon, code: coupon.code + "_COPIA", name: coupon.name + " (Cópia)", status: "DRAFT", id: undefined }),
-      });
-    } else {
-      await fetch(`/api/coupons/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: statusMap[action] }),
-      });
+    try {
+      let res: Response;
+      if (action === "permanent_delete") {
+        if (!confirm("Excluir definitivamente este cupom? Todo o histórico de utilizações e comissões dele será apagado.")) return;
+        res = await fetch(`/api/coupons/${id}?permanent=true`, { method: "DELETE" });
+      } else if (action === "close_coupon") {
+        if (!confirm("Tem certeza que deseja encerrar este cupom?")) return;
+        res = await fetch(`/api/coupons/${id}`, { method: "DELETE" });
+      } else if (action === "duplicate") {
+        const coupon = coupons.find(c => c.id === id);
+        if (!coupon) return;
+        res = await fetch("/api/coupons", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...coupon, code: coupon.code + "_COPIA", name: coupon.name + " (Cópia)", status: "DRAFT", id: undefined }),
+        });
+      } else {
+        res = await fetch(`/api/coupons/${id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: statusMap[action] }),
+        });
+      }
+      if (!res.ok) {
+        const errD = await res.json().catch(() => ({}));
+        alert(errD?.error || "Não foi possível concluir a ação.");
+      }
+    } catch {
+      alert("Erro de conexão ao executar ação.");
     }
     fetchCoupons();
   };
@@ -98,6 +124,17 @@ export default function ListaCupons() {
       <div className="bg-gray-900 border border-gray-800 rounded-2xl overflow-hidden">
         {loading ? (
           <div className="flex items-center justify-center py-12"><div className="w-8 h-8 border-4 border-green-500 border-t-transparent rounded-full animate-spin" /></div>
+        ) : error ? (
+          <div className="flex flex-col items-center justify-center gap-3 py-12 px-4 text-center">
+            <p className="text-sm font-semibold text-red-400">{error}</p>
+            <button
+              type="button"
+              onClick={fetchCoupons}
+              className="bg-gray-800 hover:bg-gray-700 text-white text-xs font-bold px-4 py-2 rounded-lg border border-gray-700 transition-colors"
+            >
+              Tentar novamente
+            </button>
+          </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -117,7 +154,12 @@ export default function ListaCupons() {
               <tbody>
                 {coupons.map(c => {
                   const badge = statusBadge[c.status] || statusBadge.CLOSED;
-                  const dl = c.discountType === "PERCENTAGE" ? `${c.discountValue}%` : c.discountType === "FIXED_VALUE" ? fmtBRL(c.discountValue || 0) : "100%";
+                  const hasDual = c.nationalDiscountPercent != null || c.internationalDiscountPercent != null;
+                  const dl = c.discountType === "PERCENTAGE"
+                    ? (hasDual
+                        ? `🇧🇷 ${c.nationalDiscountPercent ?? 0}% · 🌍 ${c.internationalDiscountPercent ?? 0}%${c.requirePremiumForInternational === true ? " (Premium)" : ""}`
+                        : `${c.discountValue ?? 0}%`)
+                    : c.discountType === "FIXED_VALUE" ? fmtBRL(c.discountValue || 0) : "100%";
                   return (
                     <tr key={c.id} className="border-b border-gray-800/50 hover:bg-gray-800/30">
                       <td className="py-3 px-4"><Link href={`/painel/cupons/${c.id}`} className="font-mono font-bold text-green-400 hover:underline">{c.code}</Link></td>
@@ -134,7 +176,10 @@ export default function ListaCupons() {
                           {c.status === "ACTIVE" && <button onClick={() => handleAction(c.id, "pause")} className="text-[11px] font-bold text-amber-400 hover:text-amber-300 px-1.5 py-0.5 rounded bg-amber-600/10">Pausar</button>}
                           {c.status === "PAUSED" && <button onClick={() => handleAction(c.id, "activate")} className="text-[11px] font-bold text-green-400 hover:text-green-300 px-1.5 py-0.5 rounded bg-green-600/10">Reativar</button>}
                           <button onClick={() => handleAction(c.id, "duplicate")} className="text-[11px] font-bold text-blue-400 hover:text-blue-300 px-1.5 py-0.5 rounded bg-blue-600/10">Duplicar</button>
-                          <button onClick={() => handleAction(c.id, "delete")} className="text-[11px] font-bold text-red-400 hover:text-red-300 px-1.5 py-0.5 rounded bg-red-600/10">Encerrar</button>
+                          {c.status !== "CLOSED" && (
+                            <button onClick={() => handleAction(c.id, "close_coupon")} className="text-[11px] font-bold text-orange-400 hover:text-orange-300 px-1.5 py-0.5 rounded bg-orange-600/10">Encerrar</button>
+                          )}
+                          <button onClick={() => handleAction(c.id, "permanent_delete")} className="text-[11px] font-bold text-red-400 hover:text-red-300 px-1.5 py-0.5 rounded bg-red-600/10">Excluir</button>
                         </div>
                       </td>
                     </tr>

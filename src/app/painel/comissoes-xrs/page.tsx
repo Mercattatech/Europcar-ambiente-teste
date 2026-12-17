@@ -1,0 +1,1796 @@
+"use client";
+
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+
+type PaymentFilter = "ALL" | "ONLINE" | "CREDIT_CARD" | "PIX" | "BALCAO" | "PIX_PENDING";
+type CheckoutFilter = "ALL" | "CHECKED_OUT" | "NOT_CHECKED_OUT";
+type DateField = "createdAt" | "pickupDate";
+type NetStatusFilter = "ALL" | "AVAILABLE" | "UNAVAILABLE";
+type AuditFilter = "ALL" | "ETO" | "POA";
+
+interface ChargeLine {
+  chrgTy: string;
+  auxK: string;
+  chrgTyDesc: string;
+  chrgPct: number | null;
+  price: number;
+  priceInBookingCurrency: number;
+  payerSide: "online" | "counter";
+  businessAccount: string | null;
+  dvrName: string | null;
+}
+
+interface PayerItem {
+  side: "online" | "counter";
+  businessAccount: string | null;
+  dvrName: string | null;
+  dueLocal: number;
+  dueBrl: number;
+}
+
+interface InsuranceItem {
+  code: string;
+  descr: string;
+  type: string;
+  dailyPrice: number | null;
+  dailyPriceBrl: number | null;
+  rentalPriceAI: number | null;
+  rentalPriceBrlAI: number | null;
+  excessLocal: number | null;
+  excessBrl: number | null;
+}
+
+interface EquipmentItem {
+  code: string;
+  descr: string;
+  qty: number;
+  type: string;
+  dailyPrice: number | null;
+  dailyPriceBrl: number | null;
+  rentalPriceAI: number | null;
+  rentalPriceBrlAI: number | null;
+}
+
+interface XrsBreakdown {
+  source: string;
+  capturedAt: string;
+  netAvailable: boolean;
+  reason?: string;
+  xrsStatusCode: string | null;
+  quoteRaw: Record<string, string | null>;
+  chargeLines: ChargeLine[];
+  payers: PayerItem[];
+  onlineDueLocal: number | null;
+  onlineDueBrl: number | null;
+  counterDueLocal: number | null;
+  counterDueBrl: number | null;
+  includedInsurances: InsuranceItem[];
+  mandatoryInsurances: InsuranceItem[];
+  optionalInsurances: InsuranceItem[];
+  equipments: EquipmentItem[];
+}
+
+interface ReservationRow {
+  id: string;
+  resNumber: string | null;
+  merchantOrderId: string;
+  status: string;
+  operationalStatus: string;
+  checkedOut: boolean;
+  createdAt: string;
+  createdAtIsoBrt: string;
+  pickupDate: string | null;
+  returnDate: string | null;
+  pickupStation: string | null;
+  returnStation: string | null;
+  contractID: string | null;
+  tarifa: string | null;
+  isPoa: boolean;
+  carCategory: string | null;
+  couponCode: string | null;
+  couponDiscountBrl: number;
+  customerName: string;
+  customerEmail: string;
+  tipoPagamento: string;
+  geraComissao: boolean;
+  cieloPaidBrl: number;
+  hasNet: boolean;
+  originalXrsBrl: number | null;
+  originalXrsLocal: number | null;
+  netCurrency: string | null;
+  exchangeRate: number | null;
+  exchangeRateIsLive?: boolean;
+  xmlExchangeRate?: number | null;
+  markupBaseBrl: number | null;
+  noMarkupItemsBrl: number;
+  clientTotalBrl: number | null;
+  markupRealBrl: number | null;
+  markupBeforeCouponBrl: number | null;
+  markupRealPercent: number | null;
+  markupBeforeCouponPercent: number | null;
+  adminMarkupPercent: number | null;
+  expectedMarkupBrl: number | null;
+  diffPercentPoints: number | null;
+  auditStatus: "POA_NO_MARKUP" | "NET_UNAVAILABLE" | "MATCH" | "DIVERGENT" | "NO_ADMIN_RECORD";
+  divergenceReasonCode?: string;
+  divergenceShortLabel?: string | null;
+  divergenceExplanation?: string | null;
+  baseComissaoBrl: number | null;
+  comissaoBrl: number;
+  hasBasicRental: boolean;
+  basicRentalLocal: number | null;
+  basicRentalBrl: number | null;
+  basicRentalDiscountBrl: number;
+  europcarPoaEligible: boolean;
+  europcarPoaComissaoLocal: number | null;
+  europcarPoaComissaoBrl: number;
+  xrsBasePriceLocal: number | null;
+  xrsBasePriceBrl: number | null;
+  optionalTotalBrl: number;
+  businessAccount: string | null;
+  onlineDueLocal: number | null;
+  counterDueLocal: number | null;
+  onlineDueBrl: number | null;
+  counterDueBrl: number | null;
+  xrsSource: string | null;
+  xrsBreakdown: XrsBreakdown | null;
+}
+
+interface TotalsSummary {
+  count: number;
+  withNetCount: number;
+  unavailableNetCount: number;
+  checkedOutCount: number;
+  poaCount: number;
+  etoCount: number;
+  matchCount: number;
+  divergentCount: number;
+  poaWithBasicRentalCount: number;
+  poaCheckedOutCount: number;
+  totalOriginalXrsBrl: number;
+  totalMarkupBaseBrl: number;
+  totalClientBrl: number;
+  totalMarkupRealBrl: number;
+  weightedMarkupPercent: number | null;
+  totalBaseComissaoBrl: number;
+  totalComissaoBrl: number;
+  totalPoaBasicRentalBrl: number;
+  totalEuropcarPoaComissaoBrl: number;
+  totalEuropcarPoaComissaoCoBrl: number;
+  totalOnlineXrsBrl: number;
+  totalCounterXrsBrl: number;
+  totalCieloPaidBrl: number;
+  totalCouponDiscountBrl: number;
+}
+
+const OP_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
+  R: { label: "R - On Request", cls: "bg-yellow-500/15 text-yellow-300 border-yellow-500/30" },
+  S: { label: "S - Sold", cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
+  CF: { label: "CF - Confirmed", cls: "bg-blue-500/15 text-blue-300 border-blue-500/30" },
+  CO: { label: "CO - Check-out feito", cls: "bg-purple-500/20 text-purple-300 border-purple-500/40" },
+  CC: { label: "CC - Cancelled", cls: "bg-red-500/15 text-red-300 border-red-500/30" },
+  CP: { label: "CP - Cancelled Prepaid", cls: "bg-orange-500/15 text-orange-300 border-orange-500/30" },
+  TD: { label: "TD - Turn Down", cls: "bg-gray-600/20 text-gray-300 border-gray-500/30" },
+  NS: { label: "NS - No Show", cls: "bg-gray-600/20 text-gray-400 border-gray-500/30" },
+};
+
+const PAYMENT_OPTIONS: { key: PaymentFilter; label: string; cls: string; activeCls: string }[] = [
+  { key: "ALL", label: "Todas", cls: "text-gray-300 border-gray-700 bg-gray-800/60", activeCls: "text-white border-white bg-gray-700" },
+  { key: "ONLINE", label: "Cartão + PIX", cls: "text-teal-300 border-teal-800 bg-teal-950/40", activeCls: "text-white border-teal-400 bg-teal-700" },
+  { key: "CREDIT_CARD", label: "Cartão Crédito", cls: "text-blue-300 border-blue-800 bg-blue-950/40", activeCls: "text-white border-blue-400 bg-blue-700" },
+  { key: "PIX", label: "PIX (Pago)", cls: "text-emerald-300 border-emerald-800 bg-emerald-950/40", activeCls: "text-white border-emerald-400 bg-emerald-700" },
+  { key: "BALCAO", label: "Balcão (POA)", cls: "text-amber-300 border-amber-800 bg-amber-950/40", activeCls: "text-white border-amber-400 bg-amber-700" },
+  { key: "PIX_PENDING", label: "PIX Pendente", cls: "text-orange-300 border-orange-800 bg-orange-950/40", activeCls: "text-white border-orange-400 bg-orange-700" },
+];
+
+const CHECKOUT_OPTIONS: { key: CheckoutFilter; label: string }[] = [
+  { key: "ALL", label: "Todos (Check-out)" },
+  { key: "CHECKED_OUT", label: "Check-out feito (CO)" },
+  { key: "NOT_CHECKED_OUT", label: "Ainda não retirou" },
+];
+
+const AUDIT_OPTIONS: { key: AuditFilter; label: string }[] = [
+  { key: "ALL", label: "Todas tarifas" },
+  { key: "ETO", label: "Somente ETO (c/ markup)" },
+  { key: "POA", label: "Somente POA (0% markup)" },
+];
+
+function fmtBrl(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  return v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+
+function fmtMoney(v: number | null | undefined, currency: string | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  const cur = (currency || "").toUpperCase();
+  const numStr = v.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (!cur) return numStr;
+  if (cur === "BRL") return `R$ ${numStr}`;
+  return `${cur} ${numStr}`;
+}
+
+function fmtPct(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+  return `${v.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+}
+
+function toISODate(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function formatDateBr(iso: string | null | undefined): string {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return "—";
+  const [y, m, d] = iso.slice(0, 10).split("-");
+  return `${d}/${m}/${y}`;
+}
+
+export default function PainelComissoesXrsPage() {
+  const [rows, setRows] = useState<ReservationRow[]>([]);
+  const [stations, setStations] = useState<string[]>([]);
+  const [rate, setRate] = useState<number>(0);
+  const [rateInput, setRateInput] = useState<string>("");
+  const [savingRate, setSavingRate] = useState<boolean>(false);
+  const [rateSavedMsg, setRateSavedMsg] = useState<string>("");
+  const [totals, setTotals] = useState<TotalsSummary | null>(null);
+  const [totalRecordsInDb, setTotalRecordsInDb] = useState<number>(0);
+
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string>("");
+
+  // Filtros
+  const [dateField, setDateField] = useState<DateField>("createdAt");
+  const [startDate, setStartDate] = useState<string>("");
+  const [endDate, setEndDate] = useState<string>("");
+  const [stationFilter, setStationFilter] = useState<string>("ALL");
+  const [paymentFilter, setPaymentFilter] = useState<PaymentFilter>("ALL");
+  const [checkoutFilter, setCheckoutFilter] = useState<CheckoutFilter>("ALL");
+  const [statusFilter, setStatusFilter] = useState<string>("NOT_CANCELLED");
+  const [netStatusFilter, setNetStatusFilter] = useState<NetStatusFilter>("ALL");
+  const [auditFilter, setAuditFilter] = useState<AuditFilter>("ALL");
+  const [searchText, setSearchText] = useState<string>("");
+  const [debouncedSearch, setDebouncedSearch] = useState<string>("");
+  const [exchangeRatesInfo, setExchangeRatesInfo] = useState<{
+    source: string;
+    updatedAt: string;
+    ratesToBrl: Record<string, number | null>;
+  } | null>(null);
+  const [refreshingRates, setRefreshingRates] = useState<boolean>(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Paginação
+  const [page, setPage] = useState<number>(1);
+  const [pageSize] = useState<number>(25);
+  const [pagination, setPagination] = useState<{
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  }>({ page: 1, pageSize: 25, totalItems: 0, totalPages: 1 });
+
+  // Detalhes expansíveis XRS (carregamento sob demanda por linha)
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [breakdownsById, setBreakdownsById] = useState<Record<string, XrsBreakdown | null>>({});
+  const [loadingDetailIds, setLoadingDetailIds] = useState<Record<string, boolean>>({});
+  const [repairingRowIds, setRepairingRowIds] = useState<Record<string, boolean>>({});
+
+  // Backfill histórico
+  const [backfillCounts, setBackfillCounts] = useState<{
+    total: number;
+    withNet: number;
+    pending: number;
+    netUnavailable: number;
+    checkedOutCount: number;
+    incomplete?: number;
+  } | null>(null);
+  const [backfilling, setBackfilling] = useState<boolean>(false);
+  const [backfillMsg, setBackfillMsg] = useState<string>("");
+  const stopBackfillRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(searchText);
+    }, 350);
+    return () => clearTimeout(t);
+  }, [searchText]);
+
+  const buildFilterParams = useCallback(() => {
+    const params = new URLSearchParams();
+    params.set("dateField", dateField);
+    if (startDate) params.set("startDate", startDate);
+    if (endDate) params.set("endDate", endDate);
+    if (stationFilter !== "ALL") params.set("station", stationFilter);
+    if (paymentFilter !== "ALL") params.set("payment", paymentFilter);
+    if (checkoutFilter !== "ALL") params.set("checkout", checkoutFilter);
+    if (statusFilter) params.set("status", statusFilter);
+    if (netStatusFilter !== "ALL") params.set("netStatus", netStatusFilter);
+    if (auditFilter !== "ALL") params.set("audit", auditFilter);
+    if (debouncedSearch.trim()) params.set("q", debouncedSearch.trim());
+    return params;
+  }, [
+    dateField,
+    startDate,
+    endDate,
+    stationFilter,
+    paymentFilter,
+    checkoutFilter,
+    statusFilter,
+    netStatusFilter,
+    auditFilter,
+    debouncedSearch,
+  ]);
+
+  const fetchBackfillStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/admin/comissoes-xrs/backfill");
+      if (res.ok) {
+        const d = await res.json();
+        setBackfillCounts(d);
+      }
+    } catch {
+      /* silencioso */
+    }
+  }, []);
+
+  const fetchReport = useCallback(async (forceRefreshRates = false) => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    abortControllerRef.current = ctrl;
+
+    setLoading(true);
+    if (forceRefreshRates) setRefreshingRates(true);
+    setError("");
+    try {
+      const params = buildFilterParams();
+      params.set("page", String(page));
+      params.set("pageSize", String(pageSize));
+      if (forceRefreshRates) params.set("refreshRates", "1");
+
+      const res = await fetch(`/api/admin/comissoes-xrs?${params.toString()}`, { signal: ctrl.signal });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        setError(errData?.error || `Erro HTTP ${res.status} ao carregar relatório`);
+        return;
+      }
+      const d = await res.json();
+      if (d.error) {
+        setError(d.error);
+      } else {
+        setRows(Array.isArray(d.reservations) ? d.reservations : []);
+        setStations(Array.isArray(d.stations) ? d.stations : []);
+        const apiRate = Number(d.rate || 0);
+        setRate(apiRate);
+        setRateInput((prev) => (prev === "" ? String(apiRate) : prev));
+        setTotals(d.totals || null);
+        setTotalRecordsInDb(Number(d.totalRecordsInDb || 0));
+        if (d.exchangeRates) setExchangeRatesInfo(d.exchangeRates);
+        if (d.pagination) setPagination(d.pagination);
+      }
+    } catch (err: any) {
+      if (err?.name === "AbortError") return;
+      setError("Erro de conexão com o servidor");
+    } finally {
+      if (abortControllerRef.current === ctrl) {
+        setLoading(false);
+        setRefreshingRates(false);
+      }
+    }
+  }, [buildFilterParams, page, pageSize]);
+
+  const filterKey = useMemo(
+    () =>
+      [
+        dateField,
+        startDate,
+        endDate,
+        stationFilter,
+        paymentFilter,
+        checkoutFilter,
+        statusFilter,
+        netStatusFilter,
+        auditFilter,
+        debouncedSearch,
+      ].join("|"),
+    [
+      dateField,
+      startDate,
+      endDate,
+      stationFilter,
+      paymentFilter,
+      checkoutFilter,
+      statusFilter,
+      netStatusFilter,
+      auditFilter,
+      debouncedSearch,
+    ]
+  );
+
+  const prevFilterKeyRef = useRef<string>(filterKey);
+
+  useEffect(() => {
+    if (prevFilterKeyRef.current !== filterKey) {
+      prevFilterKeyRef.current = filterKey;
+      if (page !== 1) {
+        setPage(1);
+        return;
+      }
+    }
+    fetchReport(false);
+  }, [filterKey, page, fetchReport]);
+
+  useEffect(() => {
+    fetchBackfillStatus();
+  }, [fetchBackfillStatus]);
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  const runBackfill = async (mode: "pending" | "missing_xrs" | "incomplete" | "all", useXrsFallback = false) => {
+    stopBackfillRef.current = false;
+    setBackfilling(true);
+    let processedTotal = 0;
+    let fromLog = 0;
+    let fromXrs = 0;
+    let unavail = 0;
+    let checkoutSynced = 0;
+    let offset = 0;
+    const batchSize = mode === "missing_xrs" ? 4 : 10;
+    const modeLabel =
+      mode === "pending"
+        ? "pendentes (LogXRS rápido)"
+        : mode === "missing_xrs"
+          ? "faltantes no XRS + Check-out"
+          : mode === "incomplete"
+            ? "sem itens/BA (LogXRS + Split)"
+            : "todas via LogXRS";
+
+    try {
+      for (let i = 0; i < 400; i++) {
+        if (stopBackfillRef.current) {
+          setBackfillMsg(
+            `Pausado pelo usuário após ${processedTotal} reservas (${fromLog} LogXRS · ${fromXrs} XRS · ${unavail} indisponíveis · ${checkoutSynced} check-outs atualizados).`
+          );
+          break;
+        }
+
+        setBackfillMsg(
+          `Processando ${modeLabel}... ${processedTotal} analisadas | ${fromLog} LogXRS · ${fromXrs} XRS · ${unavail} indisponíveis · ${checkoutSynced} check-outs`
+        );
+
+        let d: any = null;
+        let lastErr = "";
+
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          if (stopBackfillRef.current) break;
+          try {
+            const res = await fetch("/api/admin/comissoes-xrs/backfill", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode, useXrsFallback, batchSize, offset }),
+            });
+            const body = await res.json().catch(() => null);
+            if (res.ok && body && !body.error) {
+              d = body;
+              break;
+            }
+            lastErr = body?.error || `HTTP ${res.status}`;
+            if (res.status < 500 && res.status !== 429) break;
+          } catch (e: any) {
+            lastErr = e?.message || "Erro de rede";
+          }
+          if (attempt < 3) {
+            setBackfillMsg(`Instabilidade temporária (${lastErr}). Tentando novamente (${attempt}/3)...`);
+            await sleep(2000);
+          }
+        }
+
+        if (!d) {
+          setBackfillMsg(
+            `Interrompido após ${processedTotal} reservas (${lastErr}). Você pode retomar a qualquer momento.`
+          );
+          break;
+        }
+
+        processedTotal += d.processed || 0;
+        fromLog += d.filledFromLog || 0;
+        fromXrs += d.filledFromXrs || 0;
+        unavail += d.markedUnavailable || 0;
+        checkoutSynced += d.checkoutSynced || 0;
+        offset = d.nextOffset || 0;
+
+        if ((d.remaining || 0) <= 0 || (d.processed || 0) === 0) {
+          setBackfillMsg(
+            `Concluído (${modeLabel}): ${processedTotal} processadas (${fromLog} via LogXRS, ${fromXrs} via XRS, ${unavail} net indisponível, ${checkoutSynced} status de check-out sincronizados).`
+          );
+          break;
+        }
+      }
+    } finally {
+      setBackfilling(false);
+      await Promise.all([fetchReport(), fetchBackfillStatus()]);
+    }
+  };
+
+  const applyDatePreset = (preset: "today" | "7d" | "30d" | "month" | "lastMonth" | "all") => {
+    const now = new Date();
+    if (preset === "all") {
+      setStartDate("");
+      setEndDate("");
+      return;
+    }
+    if (preset === "today") {
+      const iso = toISODate(now);
+      setStartDate(iso);
+      setEndDate(iso);
+      return;
+    }
+    if (preset === "7d") {
+      const start = new Date(now);
+      start.setDate(now.getDate() - 6);
+      setStartDate(toISODate(start));
+      setEndDate(toISODate(now));
+      return;
+    }
+    if (preset === "30d") {
+      const start = new Date(now);
+      start.setDate(now.getDate() - 29);
+      setStartDate(toISODate(start));
+      setEndDate(toISODate(now));
+      return;
+    }
+    if (preset === "month") {
+      const start = new Date(now.getFullYear(), now.getMonth(), 1);
+      setStartDate(toISODate(start));
+      setEndDate(toISODate(now));
+      return;
+    }
+    if (preset === "lastMonth") {
+      const start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const end = new Date(now.getFullYear(), now.getMonth(), 0);
+      setStartDate(toISODate(start));
+      setEndDate(toISODate(end));
+    }
+  };
+
+  const rateNum = useMemo(() => {
+    const n = parseFloat(String(rateInput).replace(",", "."));
+    return Number.isFinite(n) && n >= 0 ? n : rate;
+  }, [rateInput, rate]);
+
+  const handleSaveRate = async () => {
+    setSavingRate(true);
+    setRateSavedMsg("");
+    try {
+      const res = await fetch("/api/admin/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: "COMMISSION_RATE", value: String(rateNum) }),
+      });
+      if (!res.ok) {
+        alert("Erro ao salvar percentual de comissão");
+        return;
+      }
+      setRate(rateNum);
+      setRateSavedMsg("Salvo");
+      setTimeout(() => setRateSavedMsg(""), 2500);
+    } catch {
+      alert("Erro de conexão ao salvar percentual de comissão");
+    } finally {
+      setSavingRate(false);
+    }
+  };
+
+  const totalComissaoLive = useMemo(() => {
+    if (!totals) return 0;
+    const base = Number(totals.totalBaseComissaoBrl || 0);
+    return Math.round((base * (rateNum / 100) + Number.EPSILON) * 100) / 100;
+  }, [totals, rateNum]);
+
+  const appendScreenFxParams = (params: URLSearchParams) => {
+    if (!exchangeRatesInfo?.ratesToBrl) return;
+    const pairs = Object.entries(exchangeRatesInfo.ratesToBrl)
+      .filter(([code, val]) => code !== "BRL" && typeof val === "number" && Number.isFinite(val) && val > 0)
+      .map(([code, val]) => `${code}:${Number(val)}`);
+    if (pairs.length > 0) {
+      params.set("fxRates", pairs.join(","));
+    }
+  };
+
+  const exportCsv = () => {
+    const params = buildFilterParams();
+    params.set("commissionRate", String(rateNum));
+    appendScreenFxParams(params);
+    params.set("export", "csv");
+    window.location.href = `/api/admin/comissoes-xrs?${params.toString()}`;
+  };
+
+  const exportPoaCsv = () => {
+    const params = buildFilterParams();
+    appendScreenFxParams(params);
+    params.set("export", "csv_poa");
+    window.location.href = `/api/admin/comissoes-xrs?${params.toString()}`;
+  };
+
+  const loadRowDetail = async (id: string, force = false) => {
+    if (!force && (breakdownsById[id] !== undefined || loadingDetailIds[id])) return;
+    setLoadingDetailIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      const res = await fetch(`/api/admin/comissoes-xrs?detailId=${encodeURIComponent(id)}`);
+      if (res.ok) {
+        const d = await res.json();
+        setBreakdownsById((prev) => ({ ...prev, [id]: d?.xrsBreakdown ?? null }));
+      }
+    } catch {
+      /* silencioso */
+    } finally {
+      setLoadingDetailIds((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const toggleExpand = (id: string) => {
+    const nextOpen = !expandedIds[id];
+    setExpandedIds((prev) => ({ ...prev, [id]: nextOpen }));
+    if (nextOpen) {
+      void loadRowDetail(id);
+    }
+  };
+
+  const repairSingleReservation = async (row: ReservationRow) => {
+    if (!row.resNumber) return;
+    setRepairingRowIds((prev) => ({ ...prev, [row.id]: true }));
+    try {
+      await fetch("/api/admin/comissoes-xrs/backfill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "incomplete",
+          resNumber: row.resNumber,
+          useXrsFallback: true,
+        }),
+      });
+      await Promise.all([loadRowDetail(row.id, true), fetchReport(false), fetchBackfillStatus()]);
+    } catch {
+      /* silencioso */
+    } finally {
+      setRepairingRowIds((prev) => ({ ...prev, [row.id]: false }));
+    }
+  };
+
+  const showingFrom = pagination.totalItems === 0 ? 0 : (pagination.page - 1) * pagination.pageSize + 1;
+  const showingTo = Math.min(pagination.totalItems, pagination.page * pagination.pageSize);
+
+  return (
+    <div className="space-y-6 text-gray-100">
+      {/* Header */}
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+        <div>
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h1 className="text-2xl font-bold text-white">Comissões XRS — Auditoria NET &amp; Markup Real</h1>
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-medium">
+              Valor Original XRS × Base c/ Markup × Cobrado Cielo
+            </span>
+          </div>
+          <p className="text-sm text-gray-400 mt-1 max-w-4xl">
+            <strong className="text-gray-200">Base onde Markup Aplicou</strong> ={" "}
+            <code className="text-blue-300">Basic Rental (00001)</code> ·{" "}
+            <strong className="text-gray-200">Markup Real</strong> ={" "}
+            <code className="text-emerald-300">Basic Rental × % Setado</code> (POA sempre R$ 0,00) ·{" "}
+            <strong className="text-gray-200">Sua Comissão</strong> ={" "}
+            <code className="text-amber-300">% editável × Markup Real</code> (somente ETO Cartão/PIX).
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => runBackfill("pending", false)}
+            disabled={backfilling}
+            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
+            title="Lê todas as reservas pendentes direto do XML salvo em LogXRS (rápido, sem chamar XRS externo)"
+          >
+            {backfilling ? "Sincronizando..." : `1. Carregar pendentes (${backfillCounts?.pending ?? "..."})`}
+          </button>
+          <button
+            onClick={() => runBackfill("missing_xrs", true)}
+            disabled={backfilling}
+            className="px-3.5 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-600 disabled:opacity-50 text-gray-200 text-xs font-semibold transition cursor-pointer"
+            title="Consulta no XRS (search.searchbyid) apenas reservas sem XML salvo e atualiza Check-out (CO)"
+          >
+            2. Buscar faltantes no XRS + Check-out
+          </button>
+          {(backfillCounts?.incomplete ?? 0) > 0 && (
+            <button
+              onClick={() => runBackfill("incomplete", false)}
+              disabled={backfilling}
+              className="px-3.5 py-2 rounded-lg bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
+              title="Reprocessa reservas com XML incompleto (sem itens de cobrança ou divisão BA/Balcão)"
+            >
+              3. Reparar sem itens/BA ({backfillCounts?.incomplete})
+            </button>
+          )}
+          {backfilling && (
+            <button
+              onClick={() => {
+                stopBackfillRef.current = true;
+              }}
+              className="px-3 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold transition cursor-pointer"
+            >
+              Parar
+            </button>
+          )}
+          <button
+            onClick={exportCsv}
+            disabled={loading || pagination.totalItems === 0}
+            className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-xs font-semibold transition cursor-pointer"
+          >
+            Exportar CSV ({totals?.count ?? pagination.totalItems})
+          </button>
+          <button
+            onClick={exportPoaCsv}
+            disabled={loading || (totals?.poaCount ?? 0) === 0}
+            className="px-3.5 py-2 rounded-lg bg-cyan-700 hover:bg-cyan-600 disabled:opacity-40 text-white text-xs font-semibold transition cursor-pointer"
+            title="Exporta relatório específico das reservas POA com Basic Rental (00001) e Comissão 10% da Europcar Brasil"
+          >
+            Relatório POA 10% ({totals?.poaCount ?? 0})
+          </button>
+        </div>
+      </div>
+
+      {/* Câmbio Atual Ao Vivo + Progresso do Backfill */}
+      <div className="bg-gray-900/90 border border-gray-800 rounded-xl px-4 py-3 space-y-2 text-xs">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3 text-gray-300">
+            <span>
+              Base total: <strong className="text-white">{totalRecordsInDb}</strong> reservas
+            </span>
+            {backfillCounts && (
+              <>
+                <span className="text-emerald-400">
+                  XMLs XRS salvos: <strong>{backfillCounts.withNet}</strong>
+                </span>
+                <span className="text-amber-300">
+                  Pendentes de leitura: <strong>{backfillCounts.pending}</strong>
+                </span>
+                <span className="text-gray-400">
+                  Sem xrsBasePrice: <strong>{backfillCounts.netUnavailable}</strong>
+                </span>
+                {(backfillCounts.incomplete ?? 0) > 0 && (
+                  <span className="text-amber-400">
+                    Sem itens/BA: <strong>{backfillCounts.incomplete}</strong>
+                  </span>
+                )}
+                <span className="text-purple-300">
+                  Check-out feito (CO): <strong>{backfillCounts.checkedOutCount}</strong>
+                </span>
+              </>
+            )}
+          </div>
+          {backfillMsg && <div className="text-emerald-300 font-medium">{backfillMsg}</div>}
+        </div>
+
+        <div className="pt-2 border-t border-gray-800/80 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-gray-300">
+            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+              Câmbio Atual (Ao Vivo)
+            </span>
+            {exchangeRatesInfo?.ratesToBrl ? (
+              <>
+                {(['EUR', 'USD', 'GBP', 'CHF', 'ZAR'] as const).map((code) => {
+                  const val = exchangeRatesInfo.ratesToBrl[code];
+                  if (!val) return null;
+                  return (
+                    <span key={code}>
+                      <span className="text-gray-400">{code}:</span>{" "}
+                      <strong className="text-white">R$ {Number(val).toFixed(4)}</strong>
+                    </span>
+                  );
+                })}
+                <span className="text-gray-500">
+                  Fonte: {exchangeRatesInfo.source} ·{" "}
+                  {exchangeRatesInfo.updatedAt
+                    ? new Date(exchangeRatesInfo.updatedAt).toLocaleTimeString("pt-BR", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })
+                    : ""}
+                </span>
+              </>
+            ) : (
+              <span className="text-gray-500">Carregando cotações...</span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => fetchReport(true)}
+            disabled={loading || refreshingRates}
+            className="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-50 border border-gray-700 text-[11px] text-emerald-300 font-medium cursor-pointer"
+          >
+            {refreshingRates ? "Atualizando câmbio..." : "↻ Atualizar câmbio"}
+          </button>
+        </div>
+      </div>
+
+      {/* Barra de Filtros */}
+      <div className="bg-gray-900 border border-gray-800 rounded-xl p-4 space-y-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-6 gap-3">
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">Filtrar data por</label>
+            <select
+              value={dateField}
+              onChange={(e) => setDateField(e.target.value as DateField)}
+              className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-2 text-xs text-white"
+            >
+              <option value="createdAt">Data da reserva</option>
+              <option value="pickupDate">Data de retirada (Check-out)</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">Data inicial</label>
+            <input
+              type="date"
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+              className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-2 text-xs text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">Data final</label>
+            <input
+              type="date"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+              className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-2 text-xs text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">Estação retirada</label>
+            <select
+              value={stationFilter}
+              onChange={(e) => setStationFilter(e.target.value)}
+              className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-2 text-xs text-white"
+            >
+              <option value="ALL">Todas as estações</option>
+              {stations.map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">Status</label>
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-2 text-xs text-white"
+            >
+              <option value="NOT_CANCELLED">Ativas (Sem canceladas)</option>
+              <option value="ALL">Todos os status</option>
+              <option value="CONFIRMED">Confirmadas (Site)</option>
+              <option value="ON_REQUEST">On Request</option>
+              <option value="PENDING_PIX">PIX Pendente</option>
+              <option value="CANCELLED">Canceladas</option>
+              <option value="CO">CO - Checked Out</option>
+              <option value="S">S - Sold</option>
+              <option value="CF">CF - Confirmed</option>
+              <option value="R">R - On Request</option>
+              <option value="CC">CC - Cancelled Client</option>
+              <option value="CP">CP - Cancelled Prepaid</option>
+              <option value="TD">TD - Turn Down</option>
+              <option value="NS">NS - No Show</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] uppercase tracking-wider text-gray-400 mb-1">Disponibilidade NET</label>
+            <select
+              value={netStatusFilter}
+              onChange={(e) => setNetStatusFilter(e.target.value as NetStatusFilter)}
+              className="w-full bg-gray-950 border border-gray-700 rounded-lg px-2.5 py-2 text-xs text-white"
+            >
+              <option value="ALL">Todas</option>
+              <option value="AVAILABLE">Com NET XRS</option>
+              <option value="UNAVAILABLE">Net indisponível</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Atalhos de data + Busca */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-gray-400 mr-1">Período rápido:</span>
+            {[
+              { id: "today", label: "Hoje" },
+              { id: "7d", label: "7 dias" },
+              { id: "30d", label: "30 dias" },
+              { id: "month", label: "Este mês" },
+              { id: "lastMonth", label: "Mês passado" },
+              { id: "all", label: "Todo histórico" },
+            ].map((p) => (
+              <button
+                key={p.id}
+                onClick={() => applyDatePreset(p.id as any)}
+                className="px-2.5 py-1 rounded-md bg-gray-800 hover:bg-gray-700 border border-gray-700 text-[11px] text-gray-200 cursor-pointer"
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="w-full lg:w-72">
+            <input
+              type="text"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="Buscar reserva, cliente, email ou estação..."
+              className="w-full bg-gray-950 border border-gray-700 rounded-lg px-3 py-1.5 text-xs text-white placeholder-gray-500"
+            />
+          </div>
+        </div>
+
+        {/* Pagamento, Check-out do carro e Auditoria */}
+        <div className="flex flex-col gap-2.5 pt-2 border-t border-gray-800">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-gray-400 mr-1">Pagamento:</span>
+              {PAYMENT_OPTIONS.map((opt) => {
+                const active = paymentFilter === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    onClick={() => setPaymentFilter(opt.key)}
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                      active ? opt.activeCls : opt.cls
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-gray-400 mr-1">Check-out do carro:</span>
+              {CHECKOUT_OPTIONS.map((opt) => {
+                const active = checkoutFilter === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    onClick={() => setCheckoutFilter(opt.key)}
+                    className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                      active
+                        ? "bg-purple-700 border-purple-400 text-white"
+                        : "bg-gray-800/60 border-gray-700 text-gray-300 hover:bg-gray-800"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-gray-400 mr-1">Auditoria de Tarifa &amp; %:</span>
+            {AUDIT_OPTIONS.map((opt) => {
+              const active = auditFilter === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  onClick={() => setAuditFilter(opt.key)}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                    active
+                      ? "bg-indigo-700 border-indigo-400 text-white"
+                      : "bg-gray-800/60 border-gray-700 text-gray-300 hover:bg-gray-800"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* KPIs respeitando os filtros */}
+      {totals && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
+          <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
+            <div className="text-xs text-gray-400">Valor Original XRS (NET Real)</div>
+            <div className="text-xl font-bold text-white mt-1">{fmtBrl(totals.totalOriginalXrsBrl)}</div>
+            <div className="text-[11px] text-gray-400 mt-1">
+              {totals.withNetCount} com NET · {totals.unavailableNetCount} indisponíveis
+            </div>
+          </div>
+
+          <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
+            <div className="text-xs text-gray-400">Base onde Markup Aplicou · Basic Rental (00001)</div>
+            <div className="text-xl font-bold text-blue-300 mt-1">{fmtBrl(totals.totalMarkupBaseBrl)}</div>
+            <div className="text-[11px] text-gray-400 mt-1">
+              {totals.etoCount} ETO · {totals.poaCount} POA (0% markup)
+            </div>
+          </div>
+
+          <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
+            <div className="text-xs text-gray-400">Total Cobrado Cliente (c/ Markup)</div>
+            <div className="text-xl font-bold text-white mt-1">{fmtBrl(totals.totalClientBrl)}</div>
+            <div className="text-[11px] text-gray-400 mt-1">
+              Cielo: {fmtBrl(totals.totalCieloPaidBrl)} · Balcão: {fmtBrl(totals.totalCounterXrsBrl)}
+            </div>
+          </div>
+
+          <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
+            <div className="text-xs text-gray-400">Markup Real (Basic Rental × %)</div>
+            <div className="text-xl font-bold text-emerald-400 mt-1">{fmtBrl(totals.totalMarkupRealBrl)}</div>
+            <div className="text-[11px] text-emerald-300 mt-1">
+              % médio: <strong>{fmtPct(totals.weightedMarkupPercent)}</strong>
+            </div>
+          </div>
+
+          <div className="bg-gray-900 border border-amber-700/50 rounded-xl p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-amber-200/90 font-medium">Sua Comissão (%) · ETO</span>
+              {rateSavedMsg && (
+                <span className="text-[10px] text-emerald-300 font-semibold">{rateSavedMsg}</span>
+              )}
+            </div>
+            <div className="text-xl font-bold text-amber-300 mt-1">{fmtBrl(totalComissaoLive)}</div>
+            <div className="flex items-center gap-1.5 mt-2">
+              <div className="relative flex-1 max-w-[92px]">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={rateInput}
+                  onChange={(e) => setRateInput(e.target.value)}
+                  className="w-full bg-gray-950 border border-gray-700 focus:border-amber-400 rounded px-2 py-1 pr-5 text-xs font-bold text-white"
+                  aria-label="Percentual da comissão"
+                />
+                <span className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[10px] text-gray-400">%</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleSaveRate}
+                disabled={savingRate}
+                className="px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer"
+                title="Salva o percentual padrão no banco de dados"
+              >
+                {savingRate ? "..." : "Salvar"}
+              </button>
+            </div>
+            <div className="text-[10px] text-purple-300 mt-1.5">
+              Base Mkup: {fmtBrl(totals.totalBaseComissaoBrl)} · CO: <strong>{totals.checkedOutCount}/{totals.count}</strong>
+            </div>
+          </div>
+
+          <div className="bg-gray-900 border border-cyan-800/70 rounded-xl p-4">
+            <div className="text-xs text-cyan-200/90">Comissão Europcar POA (10%)</div>
+            <div className="text-xl font-bold text-cyan-300 mt-1">{fmtBrl(totals.totalEuropcarPoaComissaoBrl)}</div>
+            <div className="text-[11px] text-gray-300 mt-1">
+              Basic Rental: {fmtBrl(totals.totalPoaBasicRentalBrl)}
+            </div>
+            <div className="text-[11px] text-cyan-300/80 mt-0.5">
+              CO: {fmtBrl(totals.totalEuropcarPoaComissaoCoBrl)} ({totals.poaWithBasicRentalCount}/{totals.poaCount} POA)
+            </div>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="bg-red-950/50 border border-red-700 text-red-200 px-4 py-3 rounded-xl text-sm flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            onClick={() => fetchReport(false)}
+            className="px-3 py-1 rounded bg-red-700 hover:bg-red-600 text-white text-xs font-semibold cursor-pointer"
+          >
+            Tentar novamente
+          </button>
+        </div>
+      )}
+
+      {/* Tabela principal */}
+      <div className="bg-gray-900 border border-gray-800 rounded-xl overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="bg-gray-950 border-b border-gray-800 text-gray-400 uppercase tracking-wider text-[11px]">
+                <th className="py-3 px-3">Reserva / Datas / Estação</th>
+                <th className="py-3 px-3">Cliente / Pgto / Check-out</th>
+                <th className="py-3 px-3 text-right">Valor Original (NET XRS)</th>
+                <th className="py-3 px-3 text-right">Base onde Aplicou (Basic Rental)</th>
+                <th className="py-3 px-3 text-right">Valor c/ Markup (Cliente)</th>
+                <th className="py-3 px-3 text-right">Markup Real (Basic Rental × %)</th>
+                <th className="py-3 px-3 text-right">% Markup Setado</th>
+                <th className="py-3 px-3 text-right">Comissão ({rateNum}%)</th>
+                <th className="py-3 px-3 text-right text-cyan-300">Comissão Europcar POA (10%)</th>
+                <th className="py-3 px-3">Valores XRS Separados</th>
+              </tr>
+            </thead>
+            <tbody className={`divide-y divide-gray-800/80 transition-opacity ${loading && rows.length > 0 ? "opacity-60 pointer-events-none" : ""}`}>
+              {loading && rows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-12 text-center text-gray-400">
+                    Carregando reservas e auditoria XRS...
+                  </td>
+                </tr>
+              ) : rows.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-12 text-center text-gray-400">
+                    Nenhuma reserva encontrada para os filtros selecionados.
+                  </td>
+                </tr>
+              ) : (
+                rows.map((r) => {
+                  const isOpen = !!expandedIds[r.id];
+                  const breakdown = r.xrsBreakdown ?? breakdownsById[r.id] ?? null;
+                  const isLoadingDetail = !!loadingDetailIds[r.id];
+                  const isRepairingRow = !!repairingRowIds[r.id];
+                  const isIncompleteBreakdown =
+                    !breakdown || breakdown.chargeLines.length === 0 || breakdown.payers.length === 0;
+                  const opMeta = OP_STATUS_LABELS[r.operationalStatus] || {
+                    label: r.operationalStatus,
+                    cls: "bg-gray-800 text-gray-300 border-gray-700",
+                  };
+
+                  return (
+                    <React.Fragment key={r.id}>
+                      <tr className="hover:bg-gray-800/40 align-top">
+                        {/* Reserva / Datas / Estação */}
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          <div className="font-bold text-white text-sm">{r.resNumber || "Sem resNumber"}</div>
+                          <div className="text-[11px] text-gray-400">
+                            Pedido: {r.merchantOrderId}
+                          </div>
+                          <div className="text-[11px] text-gray-400 mt-0.5">
+                            Reserva: {formatDateBr(r.createdAtIsoBrt)}
+                          </div>
+                          <div className="text-[11px] text-blue-300">
+                            Retirada: {formatDateBr(r.pickupDate)} → {formatDateBr(r.returnDate)}
+                          </div>
+                          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                            {r.pickupStation && (
+                              <span className="px-1.5 py-0.5 rounded bg-gray-800 text-gray-200 border border-gray-700 text-[10px] font-semibold">
+                                {r.pickupStation}
+                              </span>
+                            )}
+                            {r.tarifa && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                  r.isPoa
+                                    ? "bg-amber-950/50 text-amber-300 border-amber-700/40"
+                                    : "bg-indigo-950/60 text-indigo-300 border-indigo-700/40"
+                                }`}
+                              >
+                                {r.tarifa}
+                              </span>
+                            )}
+                            {r.carCategory && (
+                              <span className="text-[10px] text-gray-400">{r.carCategory}</span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Cliente / Pagamento / Check-out */}
+                        <td className="py-3 px-3 min-w-[185px]">
+                          <div className="font-medium text-white truncate max-w-[210px]" title={r.customerName}>
+                            {r.customerName}
+                          </div>
+                          <div className="text-[11px] text-gray-400 truncate max-w-[210px]" title={r.customerEmail}>
+                            {r.customerEmail || "—"}
+                          </div>
+                          <div className="flex flex-wrap gap-1 mt-1.5">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                r.tipoPagamento === "CREDIT_CARD"
+                                  ? "bg-blue-500/15 text-blue-300 border-blue-500/30"
+                                  : r.tipoPagamento === "PIX"
+                                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                    : r.tipoPagamento === "BALCAO"
+                                      ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                                      : "bg-orange-500/15 text-orange-300 border-orange-500/30"
+                              }`}
+                            >
+                              {r.tipoPagamento === "CREDIT_CARD"
+                                ? "Cartão Crédito"
+                                : r.tipoPagamento === "PIX"
+                                  ? "PIX Pago"
+                                  : r.tipoPagamento === "BALCAO"
+                                    ? "Balcão"
+                                    : "PIX Pendente"}
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] border ${opMeta.cls}`}>
+                              {opMeta.label}
+                            </span>
+                            {r.checkedOut && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-600/30 text-purple-200 border border-purple-400/50 font-semibold">
+                                Check-out OK
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Valor Original (NET XRS) */}
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          {r.hasNet ? (
+                            <>
+                              <div className="font-semibold text-white">{fmtBrl(r.originalXrsBrl)}</div>
+                              {r.originalXrsLocal !== null && r.netCurrency && r.netCurrency !== "BRL" && (
+                                <div className="text-[11px] text-gray-400">
+                                  {fmtMoney(r.originalXrsLocal, r.netCurrency)}
+                                </div>
+                              )}
+                              {!r.isPoa && (r.onlineDueBrl !== null || r.counterDueBrl !== null) && (
+                                <div className="text-[10px] text-gray-400 mt-0.5">
+                                  BA: {fmtBrl(r.onlineDueBrl)} · Balc: {fmtBrl(r.counterDueBrl ?? 0)}
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <div>
+                              <div className="text-gray-400 font-semibold">—</div>
+                              <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-gray-800 text-amber-300 border border-amber-500/30 text-[10px]">
+                                net indisponível
+                              </span>
+                            </div>
+                          )}
+                        </td>
+
+                        {/* Base onde o Markup Aplicou (Basic Rental 00001) */}
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          {r.basicRentalBrl !== null ? (
+                            <div>
+                              <div className="font-semibold text-blue-300">{fmtBrl(r.basicRentalBrl)}</div>
+                              {r.basicRentalLocal !== null && r.netCurrency && r.netCurrency !== "BRL" && (
+                                <div className="text-[10px] text-gray-400">
+                                  {fmtMoney(r.basicRentalLocal, r.netCurrency)}
+                                </div>
+                              )}
+                              <div className="text-[10px] text-gray-500 mt-0.5">
+                                {r.isPoa ? "Basic Rental (POA 0%)" : "Basic Rental (00001)"}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-gray-500">—</span>
+                          )}
+                        </td>
+
+                        {/* Valor Cobrado com Markup (Cliente) */}
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          {r.clientTotalBrl !== null ? (
+                            <div>
+                              <div className="font-semibold text-white">{fmtBrl(r.clientTotalBrl)}</div>
+                              {!r.isPoa && (
+                                <div className="text-[10px] text-gray-400 mt-0.5">
+                                  Cielo: {fmtBrl(r.cieloPaidBrl)}
+                                  {r.counterDueBrl ? ` + Balc: ${fmtBrl(r.counterDueBrl)}` : ""}
+                                </div>
+                              )}
+                              {r.couponCode && (
+                                <div className="text-[10px] text-teal-300 mt-0.5">
+                                  Cupom {r.couponCode} (−{fmtBrl(r.couponDiscountBrl)})
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-gray-500">—</span>
+                          )}
+                        </td>
+
+                        {/* Markup Real (Basic Rental × % Setado) */}
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          {r.isPoa ? (
+                            <div>
+                              <div className="font-medium text-gray-400">R$ 0,00</div>
+                              <div className="text-[10px] text-gray-500">Sem markup</div>
+                            </div>
+                          ) : r.markupRealBrl !== null ? (
+                            <div>
+                              <div className="font-bold text-emerald-300">
+                                {fmtBrl(r.markupRealBrl)}
+                              </div>
+                              <div className="text-[10px] text-gray-500 mt-0.5">
+                                {r.adminMarkupPercent !== null
+                                  ? `${fmtPct(r.adminMarkupPercent)} × Basic Rental`
+                                  : "Basic Rental × %"}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-gray-500">—</span>
+                          )}
+                        </td>
+
+                        {/* % Markup Setado (somente o % setado, ignorando qualquer outra regra) */}
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          {r.isPoa ? (
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-gray-800 text-gray-300 border border-gray-700 text-[10px]">
+                              POA 0%
+                            </span>
+                          ) : r.adminMarkupPercent !== null ? (
+                            <div className="font-bold text-amber-300">
+                              {fmtPct(r.adminMarkupPercent)}
+                            </div>
+                          ) : (
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-gray-800 text-gray-400 border border-gray-700 text-[10px]">
+                              Sem % salvo
+                            </span>
+                          )}
+                        </td>
+
+                        {/* Comissão (% editável × Markup Real) */}
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          {r.isPoa ? (
+                            <span className="text-gray-500">R$ 0,00</span>
+                          ) : r.geraComissao && r.markupRealBrl !== null ? (
+                            <div>
+                              <div className="font-bold text-amber-300">
+                                {fmtBrl(Math.round(((r.baseComissaoBrl ?? 0) * (rateNum / 100) + Number.EPSILON) * 100) / 100)}
+                              </div>
+                              <div className="text-[10px] text-gray-400">
+                                Mkup Real: {fmtBrl(r.baseComissaoBrl)}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-gray-500">{r.geraComissao ? "—" : "R$ 0,00"}</span>
+                          )}
+                        </td>
+
+                        {/* Comissão Europcar Brasil POA (10% sobre Basic Rental 00001) */}
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          {r.isPoa ? (
+                            r.hasBasicRental ? (
+                              r.europcarPoaEligible ? (
+                                <div>
+                                  <div className="font-bold text-cyan-300">
+                                    {fmtBrl(r.europcarPoaComissaoBrl)}
+                                  </div>
+                                  {r.europcarPoaComissaoLocal !== null &&
+                                    r.netCurrency &&
+                                    r.netCurrency !== "BRL" && (
+                                      <div className="text-[10px] text-cyan-200/75">
+                                        {fmtMoney(r.europcarPoaComissaoLocal, r.netCurrency)}
+                                      </div>
+                                    )}
+                                  <div className="text-[10px] text-gray-400">
+                                    Basic Rental: {fmtBrl(r.basicRentalBrl)}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>
+                                  <div className="text-gray-500">R$ 0,00</div>
+                                  <div className="text-[10px] text-gray-500">
+                                    Cancelada/NS (BR: {fmtBrl(r.basicRentalBrl)})
+                                  </div>
+                                </div>
+                              )
+                            ) : (
+                              <div>
+                                <div className="text-gray-500">—</div>
+                                <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-gray-800 text-amber-300 border border-amber-500/30 text-[10px]">
+                                  Basic Rental indisponível
+                                </span>
+                              </div>
+                            )
+                          ) : (
+                            <span className="text-gray-600 text-[11px]" title="Aplicável apenas a reservas POA">
+                              —
+                            </span>
+                          )}
+                        </td>
+
+                        {/* Valores XRS Separados */}
+                        <td className="py-3 px-3 min-w-[220px]">
+                          <div className="space-y-1 text-[11px] text-gray-300">
+                            <div>
+                              Câmbio Atual:{" "}
+                              <strong className={r.exchangeRateIsLive ? "text-emerald-300" : "text-white"}>
+                                {r.exchangeRate !== null ? r.exchangeRate.toFixed(4) : "—"}
+                              </strong>
+                              {r.xmlExchangeRate && r.exchangeRateIsLive && Math.abs(r.xmlExchangeRate - (r.exchangeRate ?? 0)) > 0.0005 && (
+                                <span className="text-[10px] text-gray-500 ml-1" title="Câmbio original gravado no XML na data da emissão">
+                                  (XML {r.xmlExchangeRate.toFixed(4)})
+                                </span>
+                              )}{" "}
+                              · Opc. O:{" "}
+                              <strong className="text-amber-300">{fmtBrl(r.optionalTotalBrl)}</strong>
+                            </div>
+                            {r.xrsBasePriceBrl !== null && (
+                              <div className="text-[10px] text-gray-400">
+                                xrsBasePrice (diária XRS): {fmtMoney(r.xrsBasePriceLocal, r.netCurrency)} ({fmtBrl(r.xrsBasePriceBrl)})
+                              </div>
+                            )}
+                            <button
+                              onClick={() => toggleExpand(r.id)}
+                              className="mt-1 px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 border border-gray-600 text-[11px] text-blue-300 font-medium cursor-pointer"
+                            >
+                              {isOpen ? "Ocultar detalhes XRS" : "Ver todos valores XRS"}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+
+                      {/* Detalhes expansíveis: TODOS os valores vindos do XRS separados */}
+                      {isOpen && (
+                        <tr className="bg-gray-950/90 border-b border-gray-800">
+                          <td colSpan={10} className="p-4">
+                            {isLoadingDetail ? (
+                              <div className="text-gray-400 text-xs py-3">
+                                Carregando detalhes do XML XRS...
+                              </div>
+                            ) : !breakdown ? (
+                              <div className="flex flex-wrap items-center justify-between gap-3 text-gray-400 text-xs">
+                                <span>
+                                  Nenhum XML do XRS foi carregado para esta reserva ainda. Clique em &quot;1. Carregar pendentes&quot; ou &quot;2. Buscar faltantes no XRS&quot;.
+                                </span>
+                                {r.resNumber && (
+                                  <button
+                                    onClick={() => repairSingleReservation(r)}
+                                    disabled={isRepairingRow}
+                                    className="px-3 py-1 rounded bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    {isRepairingRow ? "Reparando..." : "Reparar XML desta reserva"}
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                                {isIncompleteBreakdown && r.resNumber && (
+                                  <div className="lg:col-span-2 flex flex-wrap items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/50 rounded-lg px-3 py-2 text-xs text-amber-200">
+                                    <span>
+                                      XML incompleto (itens &lt;chargeList&gt; ou divisão &lt;payerList&gt; ausentes). Você pode reprocessar buscando em bookReservation/XRS/checkout.
+                                    </span>
+                                    <button
+                                      onClick={() => repairSingleReservation(r)}
+                                      disabled={isRepairingRow}
+                                      className="px-3 py-1 rounded bg-amber-700 hover:bg-amber-600 disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      {isRepairingRow ? "Reparando..." : "Reparar XML desta reserva"}
+                                    </button>
+                                  </div>
+                                )}
+                                {/* Bloco 1: Quote bruto XRS + PayerList */}
+                                <div className="bg-gray-900 border border-gray-800 rounded-lg p-3 space-y-3">
+                                  <div className="flex items-center justify-between">
+                                    <h3 className="font-semibold text-white text-xs">
+                                      1. Atributos Brutos do &lt;quote&gt; ({breakdown.source})
+                                    </h3>
+                                    <span className="text-[10px] text-gray-400">
+                                      Status XRS: {breakdown.xrsStatusCode || "—"}
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+                                    <div className="bg-gray-950 rounded p-2">
+                                      <div className="text-gray-400">xrsBasePrice (bruto)</div>
+                                      <div className="font-bold text-gray-200">
+                                        {breakdown.quoteRaw?.xrsBasePrice || "— (ausente)"}
+                                      </div>
+                                    </div>
+                                    <div className="bg-gray-950 rounded p-2">
+                                      <div className="text-gray-400">totalRateEstimate</div>
+                                      <div className="font-bold text-blue-300">
+                                        {breakdown.quoteRaw?.totalRateEstimate || "—"}
+                                      </div>
+                                    </div>
+                                    <div className="bg-gray-950 rounded p-2">
+                                      <div className="text-gray-400">totalRateEstimateInBookingCurrency</div>
+                                      <div className="font-bold text-white">
+                                        {breakdown.quoteRaw?.totalRateEstimateInBookingCurrency || "—"}
+                                      </div>
+                                    </div>
+                                    <div className="bg-gray-950 rounded p-2">
+                                      <div className="text-gray-400">currency / bookingCurrency</div>
+                                      <div className="font-semibold text-gray-200">
+                                        {breakdown.quoteRaw?.currency || "—"} /{" "}
+                                        {breakdown.quoteRaw?.bookingCurrencyOfTotalRateEstimate || "—"}
+                                      </div>
+                                    </div>
+                                    <div className="bg-gray-950 rounded p-2">
+                                      <div className="text-gray-400">exchangeRate (XML / Atual)</div>
+                                      <div className="font-semibold text-gray-200">
+                                        {r.xmlExchangeRate ?? breakdown.quoteRaw?.exchangeRate ?? "—"} →{" "}
+                                        <span className="text-emerald-300">
+                                          {r.exchangeRate !== null ? r.exchangeRate.toFixed(4) : "—"}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <div className="bg-gray-950 rounded p-2">
+                                      <div className="text-gray-400">basePrice / isPrepaid</div>
+                                      <div className="font-semibold text-gray-200">
+                                        {breakdown.quoteRaw?.basePrice || "—"} ·{" "}
+                                        {breakdown.quoteRaw?.isPrepaid || "—"}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div>
+                                    <h4 className="font-semibold text-gray-300 text-[11px] mb-1.5">
+                                      2. Divisão &lt;payerList&gt; (Online BA × Balcão Condutor)
+                                    </h4>
+                                    {breakdown.payers.length === 0 ? (
+                                      <div className="text-[11px] text-gray-500">Sem payerList no XML.</div>
+                                    ) : (
+                                      <div className="space-y-1">
+                                        {breakdown.payers.map((p, idx) => {
+                                          const liveDueBrl =
+                                            r.exchangeRateIsLive &&
+                                            r.exchangeRate &&
+                                            r.netCurrency &&
+                                            r.netCurrency !== "BRL"
+                                              ? Math.round((p.dueLocal * r.exchangeRate + Number.EPSILON) * 100) / 100
+                                              : p.dueBrl;
+                                          return (
+                                            <div
+                                              key={idx}
+                                              className="flex items-center justify-between bg-gray-950 rounded px-2.5 py-1.5 text-[11px]"
+                                            >
+                                              <span>
+                                                {p.side === "online"
+                                                  ? `Conta Empresarial (BA ${p.businessAccount})`
+                                                  : `Balcão Condutor (${p.dvrName || "Driver"})`}
+                                              </span>
+                                              <span className="font-semibold text-white">
+                                                {fmtMoney(p.dueLocal, r.netCurrency)} | {fmtBrl(liveDueBrl)}
+                                              </span>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Bloco 2: ChargeLines separadas */}
+                                <div className="bg-gray-900 border border-gray-800 rounded-lg p-3 space-y-2">
+                                  <h3 className="font-semibold text-white text-xs">
+                                    3. Linhas de Cobrança &lt;chargeList&gt; ({breakdown.chargeLines.length})
+                                  </h3>
+                                  {breakdown.chargeLines.length === 0 ? (
+                                    <div className="text-[11px] text-gray-500">Sem chargeLines registradas.</div>
+                                  ) : (
+                                    <div className="max-h-56 overflow-y-auto divide-y divide-gray-800 text-[11px]">
+                                      {breakdown.chargeLines.map((cl, idx) => {
+                                        const isPoaBasicRentalLine =
+                                          r.isPoa &&
+                                          (String(cl.chrgTy || "").trim() === "00001" ||
+                                            /^basic\s+rental$/i.test(String(cl.chrgTyDesc || "").trim()));
+                                        const clLiveBrl =
+                                          r.exchangeRateIsLive &&
+                                          r.exchangeRate &&
+                                          r.netCurrency &&
+                                          r.netCurrency !== "BRL"
+                                            ? Math.round((cl.price * r.exchangeRate + Number.EPSILON) * 100) / 100
+                                            : cl.priceInBookingCurrency;
+                                        return (
+                                          <div
+                                            key={idx}
+                                            className={`py-1.5 flex items-center justify-between gap-2 ${
+                                              isPoaBasicRentalLine
+                                                ? "bg-cyan-950/35 px-2 rounded border border-cyan-700/50"
+                                                : ""
+                                            }`}
+                                          >
+                                            <div>
+                                              <span className="text-white font-medium">{cl.chrgTyDesc || cl.chrgTy}</span>{" "}
+                                              <span className="text-gray-500">
+                                                ({cl.chrgTy}
+                                                {cl.auxK ? `/${cl.auxK}` : ""})
+                                              </span>{" "}
+                                              <span
+                                                className={`ml-1 px-1 py-0.5 rounded text-[10px] ${
+                                                  cl.payerSide === "online"
+                                                    ? "bg-teal-950 text-teal-300"
+                                                    : "bg-amber-950 text-amber-300"
+                                                }`}
+                                              >
+                                                {cl.payerSide === "online" ? `BA ${cl.businessAccount}` : "Balcão"}
+                                              </span>
+                                              {isPoaBasicRentalLine && (
+                                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-cyan-900/70 text-cyan-200 border border-cyan-500/40 text-[10px] font-semibold">
+                                                  Base 10% Europcar POA ({fmtBrl(r.europcarPoaComissaoBrl)})
+                                                </span>
+                                              )}
+                                            </div>
+                                            <div className="text-right whitespace-nowrap font-mono">
+                                              {fmtMoney(cl.price, r.netCurrency)} · {fmtBrl(clLiveBrl)}
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {/* Bloco 3: Proteções separadas (I / M / O) */}
+                                <div className="bg-gray-900 border border-gray-800 rounded-lg p-3 space-y-2 lg:col-span-2">
+                                  <h3 className="font-semibold text-white text-xs">
+                                    4. &lt;insuranceList&gt; separado — Inclusas (I), Mandatórias (M) e Opcionais (O - fora do Net/Total)
+                                  </h3>
+                                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px]">
+                                    <div className="bg-gray-950 rounded p-2.5">
+                                      <div className="font-semibold text-emerald-300 mb-1.5">
+                                        Inclusas type=&quot;I&quot; ({breakdown.includedInsurances.length})
+                                      </div>
+                                      {breakdown.includedInsurances.length === 0 ? (
+                                        <div className="text-gray-500">Nenhuma</div>
+                                      ) : (
+                                        breakdown.includedInsurances.map((ins, i) => (
+                                          <div key={i} className="border-t border-gray-800/70 py-1">
+                                            <div className="font-semibold text-white">{ins.code}</div>
+                                            <div className="text-gray-400">
+                                              Diária: {fmtMoney(ins.dailyPrice, r.netCurrency)} | Franquia:{" "}
+                                              {fmtMoney(ins.excessLocal, r.netCurrency)} ({fmtBrl(ins.excessBrl)})
+                                            </div>
+                                          </div>
+                                        ))
+                                      )}
+                                    </div>
+
+                                    <div className="bg-gray-950 rounded p-2.5">
+                                      <div className="font-semibold text-blue-300 mb-1.5">
+                                        Mandatórias type=&quot;M&quot; ({breakdown.mandatoryInsurances.length})
+                                      </div>
+                                      {breakdown.mandatoryInsurances.length === 0 ? (
+                                        <div className="text-gray-500">Nenhuma</div>
+                                      ) : (
+                                        breakdown.mandatoryInsurances.map((ins, i) => (
+                                          <div key={i} className="border-t border-gray-800/70 py-1">
+                                            <div className="font-semibold text-white">
+                                              {ins.code} {ins.descr ? `— ${ins.descr}` : ""}
+                                            </div>
+                                            <div className="text-gray-400">
+                                              Diária (price): {fmtMoney(ins.dailyPrice, r.netCurrency)} ({fmtBrl(ins.dailyPriceBrl)})
+                                            </div>
+                                            <div className="text-gray-200">
+                                              Total locação (rentalPriceAI): {fmtMoney(ins.rentalPriceAI, r.netCurrency)} (
+                                              {fmtBrl(ins.rentalPriceBrlAI)})
+                                            </div>
+                                          </div>
+                                        ))
+                                      )}
+                                    </div>
+
+                                    <div className="bg-gray-950 rounded p-2.5 border border-amber-500/30">
+                                      <div className="font-semibold text-amber-300 mb-1.5">
+                                        Opcionais type=&quot;O&quot; ({breakdown.optionalInsurances.length}) — NÃO entram no Net/Total
+                                      </div>
+                                      {breakdown.optionalInsurances.length === 0 ? (
+                                        <div className="text-gray-500">Nenhum opcional</div>
+                                      ) : (
+                                        breakdown.optionalInsurances.map((ins, i) => (
+                                          <div key={i} className="border-t border-gray-800/70 py-1">
+                                            <div className="font-semibold text-white">
+                                              {ins.code} {ins.descr ? `— ${ins.descr}` : ""}
+                                            </div>
+                                            <div className="text-gray-400">
+                                              Diária (price): {fmtMoney(ins.dailyPrice, r.netCurrency)} ({fmtBrl(ins.dailyPriceBrl)})
+                                            </div>
+                                            <div className="text-amber-200 font-semibold">
+                                              Total locação (rentalPriceAI): {fmtMoney(ins.rentalPriceAI, r.netCurrency)} (
+                                              {fmtBrl(ins.rentalPriceBrlAI)})
+                                            </div>
+                                          </div>
+                                        ))
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {breakdown.equipments && breakdown.equipments.length > 0 && (
+                                    <div className="pt-2 border-t border-gray-800">
+                                      <div className="font-semibold text-gray-300 text-[11px] mb-1">
+                                        5. Equipamentos &lt;equipmentList&gt; ({breakdown.equipments.length})
+                                      </div>
+                                      <div className="flex flex-wrap gap-2">
+                                        {breakdown.equipments.map((eq, i) => (
+                                          <div key={i} className="bg-gray-950 rounded px-2.5 py-1.5 text-[11px]">
+                                            <strong className="text-white">
+                                              {eq.qty}x {eq.code}
+                                            </strong>{" "}
+                                            ({eq.type || "O"}) — Diária: {fmtMoney(eq.dailyPrice, r.netCurrency)} · Total:{" "}
+                                            {fmtMoney(eq.rentalPriceAI, r.netCurrency)} ({fmtBrl(eq.rentalPriceBrlAI)})
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })
+              )}
+            </tbody>
+
+            {/* Rodapé totalizador em BRL respeitando rigorosamente todas as reservas filtradas */}
+            {totals && pagination.totalItems > 0 && (
+              <tfoot>
+                <tr className="bg-gray-950 border-t-2 border-gray-700 text-xs font-bold text-white">
+                  <td className="py-3 px-3">
+                    TOTAIS FILTRADOS ({totals.count} reservas)
+                  </td>
+                  <td className="py-3 px-3 text-[11px] font-normal text-gray-300">
+                    {totals.etoCount} ETO · {totals.poaCount} POA · {totals.checkedOutCount} CO
+                  </td>
+                  <td className="py-3 px-3 text-right text-white whitespace-nowrap">
+                    {fmtBrl(totals.totalOriginalXrsBrl)}
+                  </td>
+                  <td className="py-3 px-3 text-right text-blue-300 whitespace-nowrap">
+                    {fmtBrl(totals.totalMarkupBaseBrl)}
+                  </td>
+                  <td className="py-3 px-3 text-right text-white whitespace-nowrap">
+                    {fmtBrl(totals.totalClientBrl)}
+                  </td>
+                  <td className="py-3 px-3 text-right text-emerald-400 whitespace-nowrap">
+                    {fmtBrl(totals.totalMarkupRealBrl)}
+                  </td>
+                  <td className="py-3 px-3 text-right text-amber-300 whitespace-nowrap">
+                    <div>{fmtPct(totals.weightedMarkupPercent)}</div>
+                    <div className="text-[10px] font-normal text-gray-400">
+                      % médio ETO
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 text-right text-amber-300 whitespace-nowrap">
+                    <div>{fmtBrl(totalComissaoLive)}</div>
+                    <div className="text-[10px] font-normal text-gray-400">
+                      Base: {fmtBrl(totals.totalBaseComissaoBrl)}
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 text-right text-cyan-300 whitespace-nowrap">
+                    <div>{fmtBrl(totals.totalEuropcarPoaComissaoBrl)}</div>
+                    <div className="text-[10px] font-normal text-gray-400">
+                      Basic Rental: {fmtBrl(totals.totalPoaBasicRentalBrl)}
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 text-[11px] font-normal text-gray-300">
+                    BA (XRS): <strong className="text-teal-300">{fmtBrl(totals.totalOnlineXrsBrl)}</strong> · Balcão:{" "}
+                    <strong className="text-amber-300">{fmtBrl(totals.totalCounterXrsBrl)}</strong> · Cielo:{" "}
+                    <strong className="text-white">{fmtBrl(totals.totalCieloPaidBrl)}</strong>
+                  </td>
+                </tr>
+              </tfoot>
+            )}
+          </table>
+        </div>
+
+        {/* Barra de Paginação */}
+        {pagination.totalItems > 0 && (
+          <div className="bg-gray-950/70 border-t border-gray-800 px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-gray-300">
+            <div>
+              Mostrando <strong className="text-white">{showingFrom}</strong>–
+              <strong className="text-white">{showingTo}</strong> de{" "}
+              <strong className="text-white">{pagination.totalItems}</strong> reservas filtradas
+              {loading && <span className="ml-2 text-emerald-300">· Atualizando...</span>}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={pagination.page <= 1 || loading}
+                className="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 disabled:opacity-40 border border-gray-700 text-xs text-white cursor-pointer"
+              >
+                ← Anterior
+              </button>
+              <span className="text-gray-400">
+                Página <strong className="text-white">{pagination.page}</strong> de{" "}
+                <strong className="text-white">{pagination.totalPages}</strong>
+              </span>
+              <button
+                onClick={() => setPage((p) => Math.min(pagination.totalPages, p + 1))}
+                disabled={pagination.page >= pagination.totalPages || loading}
+                className="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 disabled:opacity-40 border border-gray-700 text-xs text-white cursor-pointer"
+              >
+                Próxima →
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

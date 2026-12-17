@@ -3,8 +3,13 @@ import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/authOptions';
 import { cancelXRSReservation, voidCieloPaymentForLocalReservation } from '@/lib/europcar/cancelService';
 import { checkReservationAccess } from '@/lib/europcar/ownership';
+import { checkAdmin } from '@/lib/checkAdmin';
+import { requireStepUp2FA, verifyReservationActionToken } from '@/lib/security/twoFactor';
 import prisma from '@/lib/prisma';
 import { sendTransactionalEmail } from '@/lib/emailService';
+import { parseConsentState, getDefaultRestrictiveConsent } from '@/lib/tracking/consent';
+import { dispatchCancellationOrRefund } from '@/lib/tracking/dispatcher';
+import { recordReservationEvent } from '@/lib/reservations/recordReservationEvent';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,12 +25,36 @@ export async function POST(request: Request) {
 
     // Cliente logado (sessão) OU cliente sem login (nº da reserva + e-mail da compra)
     const session = await getServerSession(authOptions);
-    const access = await checkReservationAccess(resNumber, {
-      sessionEmail: session?.user?.email,
-      guestEmail: email,
-    });
-    if (!access.ok) {
-      return NextResponse.json({ error: access.error }, { status: access.status });
+    const isAdmin = await checkAdmin().catch(() => false);
+
+    if (isAdmin) {
+      const stepUpErr = await requireStepUp2FA(request, 'RESERVATIONS_WRITE', `Cancelamento XRS reserva ${resNumber}`);
+      if (stepUpErr) return stepUpErr;
+    } else {
+      const access = await checkReservationAccess(resNumber, {
+        sessionEmail: session?.user?.email,
+        guestEmail: email,
+      });
+      if (!access.ok) {
+        return NextResponse.json({ error: access.error }, { status: access.status });
+      }
+
+      const targetEmail = String(session?.user?.email || email || '').trim().toLowerCase();
+      const actionToken =
+        request.headers.get('x-reservation-2fa-token')?.trim() ||
+        String(body.reservationActionToken || '').trim();
+
+      if (!verifyReservationActionToken(actionToken, targetEmail, resNumber)) {
+        return NextResponse.json(
+          {
+            error: 'Confirme o código de 6 dígitos enviado para seu e-mail antes de cancelar a reserva.',
+            code: 'RESERVATION_2FA_REQUIRED',
+            resNumber,
+            email: targetEmail,
+          },
+          { status: 428 }
+        );
+      }
     }
 
     // Impedir cancelamento se o veículo já foi retirado ou entregue
@@ -54,6 +83,14 @@ export async function POST(request: Request) {
             data: { status: 'CANCELLED' }
           });
           voidCieloPaymentForLocalReservation(localRes.id).catch(() => {});
+          recordReservationEvent({
+            reservation: localRes,
+            eventType: 'CANCELADA',
+            source: 'CANCEL_API',
+            newStatus: 'CANCELLED',
+            newOpStatus: 'CC',
+            reason: body?.reason ? String(body.reason).trim() : 'Cancelada (já constava cancelada na Europcar)',
+          }).catch(() => {});
 
           if (localRes?.customerData) {
              // customerData é gravado como string JSON — sem o parse, cd.email era undefined e o e-mail nunca saía
@@ -95,7 +132,8 @@ export async function POST(request: Request) {
                    EMAIL: cd.email || '',
                    TELEFONE: cd.telefone || '',
                    NUMERO_RESERVA: resNumber,
-                   CARRO: car.carCategoryName || car.carCategorySample || car.name || '',
+                   CARRO: car.carCategorySample || booking.selectedCarName || car.carCategoryName || car.name || '',
+                   MODELO_CARRO: car.carCategorySample || booking.selectedCarName || car.carCategoryName || car.name || '',
                    CATEGORIA_CARRO: car.carCategoryCode || car.acrissCode || '',
                    DATA_RETIRADA: fmtD(booking.pickupDate || ''),
                    HORARIO_RETIRADA: fmtT(booking.pickupTime || ''),
@@ -121,7 +159,7 @@ export async function POST(request: Request) {
                   const { sendCancellationEmail } = await import('@/lib/email/sendCancellationEmail');
                   await sendCancellationEmail({
                     toEmail: cd.email, customerName: `${cd.nome||''} ${cd.sobrenome||''}`.trim(),
-                    resNumber, carName: car.carCategoryName || car.carCategorySample || '',
+                    resNumber, carName: car.carCategorySample || booking.selectedCarName || car.carCategoryName || '',
                     pickupStation: pickupStationCode, returnStation: returnStationCode,
                     pickupStationName, returnStationName,
                     pickupStationAddress, returnStationAddress,
@@ -158,6 +196,32 @@ export async function POST(request: Request) {
           data: { status: 'CANCELLED' }
         });
         voidCieloPaymentForLocalReservation(localRes.id).catch(() => {});
+        recordReservationEvent({
+          reservation: localRes,
+          eventType: 'CANCELADA',
+          source: 'CANCEL_API',
+          newStatus: 'CANCELLED',
+          newOpStatus: 'CC',
+          reason: body?.reason ? String(body.reason).trim() : 'Cancelamento confirmado via site/painel',
+        }).catch(() => {});
+
+        try {
+          const cdParsed: any = typeof localRes.customerData === 'string' ? JSON.parse(localRes.customerData) : (localRes.customerData || {});
+          const attrRec = await prisma.trackingAttribution.findFirst({ where: { resNumber } }).catch(() => null);
+          const consent = attrRec?.consentSnapshot ? parseConsentState(attrRec.consentSnapshot) : getDefaultRestrictiveConsent();
+          await dispatchCancellationOrRefund({
+            type: 'ReservationCancelled',
+            resNumber,
+            transactionId: localRes.merchantOrderId,
+            valueBRL: localRes.amountInCents ? localRes.amountInCents / 100 : undefined,
+            isSandbox: cdParsed?.isSandbox === true,
+            consent,
+            customerEmail: cdParsed?.email,
+            customerPhone: cdParsed?.telefone,
+          });
+        } catch (trackErr: any) {
+          console.warn('[cancelReservation] Falha isolada de tracking:', trackErr?.message);
+        }
 
         // Trigger Email
         if (localRes?.customerData) {
@@ -200,7 +264,8 @@ export async function POST(request: Request) {
                  EMAIL: cd.email || '',
                  TELEFONE: cd.telefone || '',
                  NUMERO_RESERVA: resNumber,
-                 CARRO: car.carCategoryName || car.carCategorySample || car.name || '',
+                 CARRO: car.carCategorySample || booking.selectedCarName || car.carCategoryName || car.name || '',
+                 MODELO_CARRO: car.carCategorySample || booking.selectedCarName || car.carCategoryName || car.name || '',
                  CATEGORIA_CARRO: car.carCategoryCode || car.acrissCode || '',
                  DATA_RETIRADA: fmtD(booking.pickupDate || ''),
                  HORARIO_RETIRADA: fmtT(booking.pickupTime || ''),

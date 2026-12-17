@@ -5,6 +5,7 @@ import { getReceiptLocale, getCurrencyFromStation } from '@/lib/receiptLocales';
 import { calculateRentalDays } from '@/lib/europcar/rentalDuration';
 import { buildExtrasListVars } from '@/lib/email/reservationEmailVars';
 import { fetchXrsSnapshot } from '@/lib/email/xrsReservationSnapshot';
+import { resolveCarModelName } from '@/lib/email/carModelResolver';
 import { isEtoContract } from '@/lib/commissions/pricingSnapshot';
 export const dynamic = 'force-dynamic';
 
@@ -253,7 +254,8 @@ export async function POST(
     MOEDA:             finalCurrency,
     MOEDA_ESTRANGEIRA: finalCurrency !== 'BRL' ? '1' : '',
     FORMA_PAGAMENTO:   fmtPagamento[paymentMethod] || paymentMethod,
-    CARRO:             car?.carCategoryName || car?.carCategorySample || car?.name || '',
+    CARRO:             resolveCarModelName(car, booking, { xrsCarSample: xrsSnap?.carModel }),
+    MODELO_CARRO:      resolveCarModelName(car, booking, { xrsCarSample: xrsSnap?.carModel }),
     CATEGORIA_CARRO:   car?.carCategoryCode || car?.acrissCode || '',
     DATA_RETIRADA:     fmtDate(pickupDateRaw),
     HORARIO_RETIRADA:  fmtTime(pickupDateRaw) || fmtTime(booking?.pickupTime || ''),
@@ -289,7 +291,7 @@ export async function POST(
         toEmail,
         customerName: `${cd?.nome || ''} ${cd?.sobrenome || ''}`.trim(),
         resNumber:    finalResNumber,
-        carName:      car?.carCategoryName || car?.carCategorySample || '',
+        carName:      car?.carCategorySample || booking?.selectedCarName || car?.carCategoryName || '',
         pickupStation: pickupStationCode,
         returnStation: returnStationCode,
         pickupStationName,
@@ -310,7 +312,7 @@ export async function POST(
         toEmail,
         customerName: `${cd?.nome || ''} ${cd?.sobrenome || ''}`.trim(),
         resNumber:    finalResNumber,
-        carName:      car?.carCategoryName || car?.carCategorySample || '',
+        carName:      car?.carCategorySample || booking?.selectedCarName || car?.carCategoryName || '',
         pickupStation: pickupStationCode,
         returnStation: returnStationCode,
         pickupStationName,

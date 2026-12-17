@@ -7,7 +7,19 @@
  */
 
 import prisma from '@/lib/prisma';
+import {
+  ensureCouponColumns,
+  COUPON_LEGACY_SELECT,
+  COUPON_USAGE_LEGACY_SELECT,
+  readCouponDualOverrides,
+  mergeCouponDualFields,
+  readPartnerCommissionOverrides,
+  mergePartnerCommissionFields,
+  resolvePartnerCommissionValue,
+  insertCouponUsageLegacy,
+} from './ensureCouponColumns';
 import { validateCoupon, ValidateCouponResult } from './validateCoupon';
+import { resolveStationScope, type CouponScope } from './couponPricing';
 
 export interface ApplyCouponInput {
   code: string;
@@ -17,6 +29,14 @@ export interface ApplyCouponInput {
   resNumber?: string;
   orderValue: number;
   carCategory?: string;
+  scope?: CouponScope;
+  stationCountry?: string;
+  pickupStation?: string;
+  baseRateBRL?: number;
+  appliedMarkupPercent?: number;
+  isPremiumTariff?: boolean;
+  discountAmountOverride?: number;
+  skipRevalidation?: boolean;
 }
 
 export interface ApplyCouponResult extends ValidateCouponResult {
@@ -33,73 +53,144 @@ function maskName(name: string): string {
 }
 
 export async function applyCoupon(input: ApplyCouponInput): Promise<ApplyCouponResult> {
-  const { code, customerEmail, customerName, reservationId, resNumber, orderValue, carCategory } = input;
+  const {
+    code,
+    customerEmail,
+    customerName,
+    reservationId,
+    resNumber,
+    orderValue,
+    carCategory,
+    scope,
+    stationCountry,
+    pickupStation,
+    baseRateBRL,
+    appliedMarkupPercent,
+    isPremiumTariff,
+    discountAmountOverride,
+    skipRevalidation,
+  } = input;
+
+  const caps = await ensureCouponColumns();
 
   // 1. Validar primeiro
-  const validation = await validateCoupon({
+  let validation = await validateCoupon({
     code,
     customerEmail,
     orderValue,
     carCategory,
+    scope,
+    stationCountry,
+    pickupStation,
+    baseRateBRL,
+    appliedMarkupPercent,
+    isPremiumTariff,
   });
 
-  if (!validation.valid) {
+  if ((!validation.valid || !validation.eligible) && skipRevalidation) {
+    // Caso o checkout já tenha validado e concluído pagamento/reserva, evita falhar na rechecagem pós-pagamento
+    const upperCode = code.toUpperCase().trim();
+    const rawCpn: any = caps.hasCouponDualColumns
+      ? await prisma.coupon.findUnique({ where: { code: upperCode }, include: { partner: true } })
+      : await prisma.coupon.findUnique({
+          where: { code: upperCode },
+          select: { ...COUPON_LEGACY_SELECT, partner: true },
+        });
+    if (rawCpn) {
+      const mergedCpn: any = caps.hasCouponDualColumns
+        ? rawCpn
+        : mergeCouponDualFields(rawCpn, await readCouponDualOverrides());
+      validation = {
+        ...validation,
+        valid: true,
+        eligible: true,
+        coupon: mergedCpn,
+        partner: mergedCpn.partner || undefined,
+      };
+    }
+  }
+
+  if (!validation.valid || !validation.eligible) {
     return { ...validation };
   }
 
   const coupon = validation.coupon!;
-  const partner = validation.partner;
+  const rawPartner = validation.partner || coupon.partner || null;
+  const partner = rawPartner
+    ? mergePartnerCommissionFields(rawPartner, await readPartnerCommissionOverrides())
+    : null;
+  const effectiveScope: CouponScope =
+    validation.scope || scope || resolveStationScope(stationCountry, pickupStation);
+  const partnerCommValue = resolvePartnerCommissionValue(partner, effectiveScope);
+  const effectiveDiscount =
+    typeof discountAmountOverride === 'number' && discountAmountOverride >= 0
+      ? Math.round(Math.min(discountAmountOverride, orderValue) * 100) / 100
+      : validation.discountAmount;
+  const effectiveFinalValue = Math.max(0, Math.round((orderValue - effectiveDiscount) * 100) / 100);
 
   // 2. Aplicar em transação atômica (evita race condition)
   try {
     const result = await prisma.$transaction(async (tx) => {
-      // Re-verificar limite dentro da transação (lock)
-      const freshCoupon = await tx.coupon.findUnique({ where: { id: coupon.id } });
+      const freshCoupon = await tx.coupon.findUnique({
+        where: { id: coupon.id },
+        select: { id: true, maxUses: true, currentUses: true },
+      });
       if (!freshCoupon) throw new Error('Cupom não encontrado');
       if (freshCoupon.maxUses !== null && freshCoupon.maxUses !== undefined && freshCoupon.currentUses >= freshCoupon.maxUses) {
         throw new Error('LIMIT_REACHED');
       }
 
-      // Incrementar contador
       await tx.coupon.update({
         where: { id: coupon.id },
         data: { currentUses: { increment: 1 } },
+        select: { id: true },
       });
 
-      // Calcular comissão
+      // Calcular comissão conforme escopo (Brasil vs Internacional)
       let commissionAmount = 0;
-      if (partner?.commissionEnabled && partner.commissionValue) {
+      if (partner?.commissionEnabled && partnerCommValue > 0) {
         const base = partner.commissionBase === 'GROSS' ? orderValue
-          : partner.commissionBase === 'NET' ? validation.finalValue
-          : partner.commissionBase === 'PAID' ? validation.finalValue
-          : partner.commissionValue; // FIXED
+          : partner.commissionBase === 'NET' ? effectiveFinalValue
+          : partner.commissionBase === 'PAID' ? effectiveFinalValue
+          : partnerCommValue; // FIXED
 
         if (partner.commissionType === 'PERCENTAGE') {
-          commissionAmount = Math.round(base * (partner.commissionValue / 100) * 100) / 100;
+          commissionAmount = Math.round(base * (partnerCommValue / 100) * 100) / 100;
         } else {
-          commissionAmount = partner.commissionValue;
+          commissionAmount = Math.round(partnerCommValue * 100) / 100;
         }
       }
 
-      // Criar CouponUsage
-      const usage = await tx.couponUsage.create({
-        data: {
-          couponId: coupon.id,
-          partnerId: partner?.id || null,
-          reservationId: reservationId || null,
-          resNumber: resNumber || null,
-          couponCodeSnapshot: coupon.code,
-          discountTypeSnapshot: coupon.discountType,
-          discountValueSnapshot: coupon.discountValue,
-          originalValue: orderValue,
-          discountAmount: validation.discountAmount,
-          finalValue: validation.finalValue,
-          customerEmail: customerEmail?.toLowerCase() || null,
-          customerNamePartial: customerName ? maskName(customerName) : null,
-          commissionAmount,
-          status: coupon.discountType === 'FREE' ? 'COURTESY' : 'CONFIRMED',
-        },
-      });
+      const usageData: any = {
+        couponId: coupon.id,
+        partnerId: partner?.id || null,
+        reservationId: reservationId || null,
+        resNumber: resNumber || null,
+        couponCodeSnapshot: coupon.code,
+        discountTypeSnapshot: coupon.discountType,
+        discountValueSnapshot: validation.appliedPercent || coupon.discountValue,
+        originalValue: orderValue,
+        discountAmount: effectiveDiscount,
+        finalValue: effectiveFinalValue,
+        customerEmail: customerEmail?.toLowerCase() || null,
+        customerNamePartial: customerName ? maskName(customerName) : null,
+        commissionAmount,
+        status: coupon.discountType === 'FREE' ? 'COURTESY' : 'CONFIRMED',
+      };
+      if (caps.hasUsageDualColumns) {
+        usageData.scopeSnapshot = validation.scope || scope || null;
+        usageData.baseRateValue = baseRateBRL ?? orderValue;
+        usageData.appliedPercent = validation.appliedPercent || null;
+        usageData.premiumTariffApplied = Boolean(isPremiumTariff);
+      }
+
+      // Criar CouponUsage com snapshot completo (fallback SQL legado se colunas novas ainda não existem)
+      const usage = caps.hasUsageDualColumns
+        ? await tx.couponUsage.create({
+            data: usageData,
+            select: { id: true },
+          })
+        : await insertCouponUsageLegacy(tx, usageData);
 
       // Criar comissão se aplicável
       let commissionRecord = null;
@@ -120,7 +211,6 @@ export async function applyCoupon(input: ApplyCouponInput): Promise<ApplyCouponR
         });
       }
 
-      // Registrar evento de auditoria
       await tx.couponAuditLog.create({
         data: {
           couponId: coupon.id,
@@ -129,8 +219,12 @@ export async function applyCoupon(input: ApplyCouponInput): Promise<ApplyCouponR
             usageId: usage.id,
             customerEmail: customerEmail?.toLowerCase(),
             orderValue,
-            discountAmount: validation.discountAmount,
-            finalValue: validation.finalValue,
+            baseRateValue: baseRateBRL ?? orderValue,
+            scope: validation.scope || scope,
+            appliedPercent: validation.appliedPercent,
+            premiumTariffApplied: Boolean(isPremiumTariff),
+            discountAmount: effectiveDiscount,
+            finalValue: effectiveFinalValue,
             resNumber,
           },
         },
@@ -141,6 +235,8 @@ export async function applyCoupon(input: ApplyCouponInput): Promise<ApplyCouponR
 
     return {
       ...validation,
+      discountAmount: effectiveDiscount,
+      finalValue: effectiveFinalValue,
       usageId: result.usage.id,
       commissionId: result.commissionRecord?.id,
     };
@@ -148,10 +244,17 @@ export async function applyCoupon(input: ApplyCouponInput): Promise<ApplyCouponR
     if (err.message === 'LIMIT_REACHED') {
       return {
         valid: false,
+        eligible: false,
         originalValue: orderValue,
         discountAmount: 0,
+        discountLocal: 0,
         finalValue: orderValue,
         discountLabel: '',
+        nationalDiscountPercent: validation.nationalDiscountPercent,
+        internationalDiscountPercent: validation.internationalDiscountPercent,
+        requirePremiumForInternational: validation.requirePremiumForInternational,
+        applyOnlyToBaseRate: validation.applyOnlyToBaseRate,
+        appliedPercent: 0,
         message: 'Este cupom acabou de atingir o limite de utilizações.',
         errorCode: 'RACE_CONDITION_LIMIT',
       };
@@ -159,10 +262,17 @@ export async function applyCoupon(input: ApplyCouponInput): Promise<ApplyCouponR
     console.error('[applyCoupon] Erro:', err);
     return {
       valid: false,
+      eligible: false,
       originalValue: orderValue,
       discountAmount: 0,
+      discountLocal: 0,
       finalValue: orderValue,
       discountLabel: '',
+      nationalDiscountPercent: validation.nationalDiscountPercent,
+      internationalDiscountPercent: validation.internationalDiscountPercent,
+      requirePremiumForInternational: validation.requirePremiumForInternational,
+      applyOnlyToBaseRate: validation.applyOnlyToBaseRate,
+      appliedPercent: 0,
       message: 'Erro ao aplicar cupom. Tente novamente.',
       errorCode: 'INTERNAL_ERROR',
     };
@@ -177,7 +287,7 @@ export async function revokeUsage(usageId: string): Promise<{ success: boolean; 
   try {
     const usage = await prisma.couponUsage.findUnique({
       where: { id: usageId },
-      include: { commissions: true },
+      select: { ...COUPON_USAGE_LEGACY_SELECT, commissions: true },
     });
 
     if (!usage) return { success: false, message: 'Utilização não encontrada.' };
@@ -186,38 +296,37 @@ export async function revokeUsage(usageId: string): Promise<{ success: boolean; 
     }
 
     await prisma.$transaction(async (tx) => {
-      // Atualizar status do usage
       await tx.couponUsage.update({
         where: { id: usageId },
         data: { status: 'CANCELLED' },
+        select: { id: true },
       });
 
-      // Decrementar contador do cupom
       await tx.coupon.update({
         where: { id: usage.couponId },
         data: { currentUses: { decrement: 1 } },
+        select: { id: true },
       });
 
-      // Cancelar comissões associadas
-      if (usage.commissions.length > 0) {
-        await tx.commission.updateMany({
-          where: { couponUsageId: usageId, status: { notIn: ['PAID'] } },
-          data: { status: 'CANCELLED' },
-        });
+      for (const comm of usage.commissions) {
+        if (comm.status !== 'PAID') {
+          await tx.commission.update({
+            where: { id: comm.id },
+            data: { status: 'CANCELLED' },
+          });
+        }
       }
 
-      // Registrar auditoria
       await tx.couponAuditLog.create({
         data: {
           couponId: usage.couponId,
           action: 'CANCELLED',
-          oldData: { usageId, status: usage.status },
-          newData: { usageId, status: 'CANCELLED', reason: 'revoke' },
+          newData: { usageId, resNumber: usage.resNumber },
         },
       });
     });
 
-    return { success: true, message: 'Utilização cancelada e cupom restaurado.' };
+    return { success: true, message: 'Utilização estornada e comissão cancelada.' };
   } catch (err: any) {
     console.error('[revokeUsage] Erro:', err);
     return { success: false, message: 'Erro ao estornar utilização.' };

@@ -4,6 +4,7 @@ import { readBooking } from '@/lib/europcar/xrsClient';
 import { sendTransactionalEmail } from '@/lib/emailService';
 import { voidCieloPaymentForLocalReservation } from '@/lib/europcar/cancelService';
 import { checkAdmin } from '@/lib/checkAdmin';
+import { recordReservationEvent, mapOperationalStatusToEventType } from '@/lib/reservations/recordReservationEvent';
 export const dynamic = 'force-dynamic';
 
 /**
@@ -250,7 +251,7 @@ export async function POST(req: Request) {
         console.log(`[sync-greenway] ${res.resNumber}: status=${res.status}${statusChanged ? ` → ${newStatus}` : ''} | opStatus=${oldOpStatus} → ${newOpStatus} (XRS: ${xrs.xrsStatusCode})${amountChanged ? ` | valor=R$ ${(res.amountInCents||0)/100} → R$ ${newAmountInCents/100}` : ''}`);
 
         // Atualizar no banco
-        await prisma.localReservation.update({
+        const updatedRes = await prisma.localReservation.update({
           where: { id: res.id },
           data: {
             ...(statusChanged && newStatus ? { status: newStatus } : {}),
@@ -259,6 +260,31 @@ export async function POST(req: Request) {
             ...(updatedCustomerDataStr ? { customerData: updatedCustomerDataStr } : {}),
           },
         });
+
+        const gwEventType = mapOperationalStatusToEventType({
+          previousStatus: res.status,
+          newStatus: updatedRes.status,
+          previousOpStatus: oldOpStatus,
+          newOpStatus,
+          amountChanged,
+        });
+        const isTerminalUnique =
+          gwEventType === 'CHECKOUT' ||
+          gwEventType === 'NO_SHOW' ||
+          gwEventType === 'CANCELADA';
+        recordReservationEvent({
+          reservation: updatedRes,
+          eventType: gwEventType,
+          source: 'SYNC_GREENWAY',
+          previousStatus: res.status,
+          newStatus: updatedRes.status,
+          previousOpStatus: oldOpStatus,
+          newOpStatus,
+          eventKey: isTerminalUnique ? `sync:${res.id}:${gwEventType}` : undefined,
+          reason: amountChanged && !opStatusChanged && !statusChanged
+            ? 'Valor sincronizado com o GreenWay'
+            : `Sincronização GreenWay: opStatus ${oldOpStatus} → ${newOpStatus}`,
+        }).catch(() => {});
 
         let action = amountChanged && !statusChanged ? 'amount_synced' : 'status_updated';
 
@@ -316,7 +342,8 @@ export async function POST(req: Request) {
                 TELEFONE: parsedCustomerData.telefone || '',
                 CPF: parsedCustomerData.cpf || '',
                 NUMERO_RESERVA: res.resNumber || '',
-                CARRO: car.carCategoryName || car.name || xrs.carCategory || '',
+                CARRO: car.carCategorySample || bookingData.selectedCarName || car.carCategoryName || car.name || xrs.carCategory || '',
+                MODELO_CARRO: car.carCategorySample || bookingData.selectedCarName || car.carCategoryName || car.name || xrs.carCategory || '',
                 DATA_RETIRADA: fmtDate(bookingData.pickupDate || xrs.pickupDate || ''),
                 HORARIO_RETIRADA: fmtTime(bookingData.pickupTime || xrs.pickupTime || ''),
                 CODIGO_LOJA_RETIRADA: pickupStationCode,
@@ -354,7 +381,7 @@ export async function POST(req: Request) {
                   toEmail: customerEmail,
                   customerName: `${customerName} ${customerLastName}`.trim(),
                   resNumber: res.resNumber || '',
-                  carName: car.carCategoryName || car.name || xrs.carCategory || '',
+                  carName: car.carCategorySample || bookingData.selectedCarName || car.carCategoryName || car.name || xrs.carCategory || '',
                   pickupStation: pickupStationCode,
                   returnStation: returnStationCode,
                   pickupStationName,

@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
+import { parseConsentFromCookieHeader } from "@/lib/tracking/consent";
+import { extractAttributionFromRequest } from "@/lib/tracking/attribution";
+import { makeCheckoutEventId, makeFunnelEventId } from "@/lib/tracking/eventId";
+import { dispatchTrackingEvent, upsertTrackingAttribution } from "@/lib/tracking/dispatcher";
+import type { CanonicalTrackingEvent } from "@/lib/tracking/types";
 
 export async function POST(req: NextRequest) {
   try {
@@ -25,6 +30,9 @@ export async function POST(req: NextRequest) {
       carPrice,
       // Step 3 data
       selectedExtras,
+      // Coupon metadata (optional)
+      couponCode,
+      couponDiscountBRL,
       // Step 4 data
       paymentMethod,
       // Step 5 data
@@ -105,6 +113,21 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // Persiste cupom em selectedExtras JSON em qualquer passo (Steps 1-5) quando informado
+    if (couponCode) {
+      const baseExtras =
+        (updateData.selectedExtras && typeof updateData.selectedExtras === "object" && !Array.isArray(updateData.selectedExtras))
+          ? updateData.selectedExtras
+          : (existing?.selectedExtras && typeof existing.selectedExtras === "object" && !Array.isArray(existing.selectedExtras))
+            ? (existing.selectedExtras as any)
+            : {};
+      updateData.selectedExtras = {
+        ...baseExtras,
+        couponCode: String(couponCode).toUpperCase().trim(),
+        ...(couponDiscountBRL !== undefined ? { couponDiscountBRL: Number(couponDiscountBRL) || 0 } : {}),
+      };
+    }
+
     // Step 4: Checkout
     if (step >= 4) {
       if (paymentMethod !== undefined) updateData.paymentMethod = paymentMethod;
@@ -151,6 +174,70 @@ export async function POST(req: NextRequest) {
           ...updateData,
         },
       });
+    }
+
+    // Persistência não-bloqueante de atribuição e eventos de funil (P0 InitiateCheckout / P1 Search, ViewContent, AddToCart)
+    try {
+      const reqConsent = parseConsentFromCookieHeader(req.headers.get("cookie"));
+      const reqAttr = extractAttributionFromRequest(req.headers, body?.attribution || null);
+
+      await upsertTrackingAttribution({
+        sessionId,
+        journeyId: journey.id,
+        resNumber: resNumber || null,
+        attribution: reqAttr,
+        consent: reqConsent,
+      });
+
+      const stepNum = Number(step || 0);
+      let canonicalEvent: CanonicalTrackingEvent | null = null;
+      let eventId = "";
+
+      if (status !== "ABANDONED" && stepNum === 1) {
+        canonicalEvent = "Search";
+        eventId = makeFunnelEventId("search", sessionId, pickupStation || "all");
+      } else if (status !== "ABANDONED" && stepNum === 2) {
+        canonicalEvent = "ViewContent";
+        eventId = makeFunnelEventId("view", sessionId, selectedCar || "car");
+      } else if (status !== "ABANDONED" && stepNum === 3) {
+        canonicalEvent = "AddToCart";
+        eventId = makeFunnelEventId("cart", sessionId, journey.selectedCar || selectedCar || "car");
+      } else if (status !== "ABANDONED" && stepNum === 4) {
+        canonicalEvent = "InitiateCheckout";
+        eventId = makeCheckoutEventId(journey.id);
+      }
+
+      if (canonicalEvent && eventId) {
+        const stCountry = String(journey.country || country || "").toUpperCase() || undefined;
+        const val = Number(journey.carPrice || carPrice || 0);
+        await dispatchTrackingEvent({
+          eventName: canonicalEvent,
+          eventId,
+          eventSourceUrl: stepNum === 4 ? "https://www.europcar.com.br/checkout" : "https://www.europcar.com.br/reservation/vehicles",
+          journeyId: journey.id,
+          sessionId,
+          isSandbox: false,
+          consent: reqConsent,
+          attribution: reqAttr,
+          userData: {
+            clientIpAddress: ipAddress,
+            clientUserAgent: userAgent,
+          },
+          commerce: {
+            value: val > 0 ? val : undefined,
+            currency: "BRL",
+            pickupStation: journey.pickupStation || undefined,
+            returnStation: journey.returnStation || undefined,
+            stationCountry: stCountry,
+            isInternational: Boolean(stCountry && stCountry !== "BR"),
+            searchTerm: journey.pickupStation || undefined,
+            contentIds: journey.selectedCar ? [journey.selectedCar] : undefined,
+            contentType: "product",
+          },
+        });
+      }
+    } catch (trackErr: any) {
+      console.warn("[Journey Track] Falha isolada de tracking:", trackErr?.message);
     }
 
     return NextResponse.json({ success: true, journeyId: journey.id });

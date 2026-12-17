@@ -7,13 +7,14 @@ import { useState, useEffect } from "react";
 import AdminLoginForm from "@/components/auth/AdminLoginForm";
 import SidebarNav, { type NavGroup, type NavItem } from "@/components/painel/SidebarNav";
 
-const ADMIN_EMAILS = ["grupomercatta@gmail.com", "matheus@grupomercatta.com.br", "matheusconti@gmail.com", "matheus@grupomercatta.com", "admin@mercatta.com.br"];
+const OWNER_EMAIL = "grupomercatta@gmail.com";
 
 const menuGroups: NavGroup[] = [
    { id: "geral", label: "Visão Geral", icon: "📊", items: [
       { href: "/painel", label: "Dashboard", icon: "📊" },
       { href: "/painel/reservas", label: "Reservas", icon: "📋" },
       { href: "/painel/relatorios", label: "Relatórios", icon: "📑" },
+      { href: "/painel/movimentacoes", label: "Base de Movimentações", icon: "📒" },
       { href: "/painel/jornada", label: "Jornada do Cliente", icon: "🗺️" },
       { href: "/painel/analytics", label: "Analytics & Insights", icon: "📈" },
    ] },
@@ -21,6 +22,7 @@ const menuGroups: NavGroup[] = [
       { href: "/painel/vendedores", label: "Vendedores", icon: "🧑‍💼" },
       { href: "/painel/vendedores/vendas", label: "Vendas & Comissões Vendedores", icon: "🧾" },
       { href: "/painel/comissoes", label: "Comissões", icon: "💰" },
+      { href: "/painel/comissoes-xrs", label: "Comissões XRS (NET)", icon: "📊" },
       { href: "/painel/cupons", label: "Cupons & Parceiros", icon: "🎟️" },
       { href: "/painel/margem", label: "Margem ETO", icon: "💹" },
    ] },
@@ -30,13 +32,14 @@ const menuGroups: NavGroup[] = [
       { href: "/painel/frota", label: "Fotos da Frota", icon: "🚗" },
       { href: "/painel/fidelidade", label: "Programas Fidelidade", icon: "✈️" },
    ] },
-   { id: "comunicacao", label: "Comunicação & IA", icon: "💬", items: [
-      { href: "/painel/agente-ia", label: "Agente de IA", icon: "🤖" },
+   { id: "comunicacao", label: "Comunicação", icon: "💬", items: [
+      { href: "/comunicado", label: "Central de Comunicados (CIO)", icon: "📢" },
       { href: "/painel/whatsapp", label: "WhatsApp Automático", icon: "📲" },
       { href: "/painel/config-email", label: "E-mails Automáticos", icon: "✉️" },
       { href: "/painel/resumo-email", label: "Resumo dos E-mails", icon: "📧" },
    ] },
    { id: "conteudo", label: "Conteúdo & Site", icon: "🌐", items: [
+      { href: "/painel/seo", label: "SEO & GEO Engine", icon: "🔎" },
       { href: "/painel/conteudo-site", label: "Conteúdo do Site", icon: "🌐" },
       { href: "/painel/termos", label: "Termos e Condições", icon: "📜" },
       { href: "/painel/resumo-checkout", label: "Resumo do Checkout", icon: "🧾" },
@@ -47,6 +50,7 @@ const menuGroups: NavGroup[] = [
       { href: "/painel/config", label: "Config Pagamento", icon: "💳" },
       { href: "/painel/tags", label: "Tags & Rastreamento", icon: "🏁" },
       { href: "/painel/xrs-monitor", label: "Monitor XRS", icon: "🛰️" },
+      { href: "/painel/mcp", label: "Central MCP (IA)", icon: "🔌" },
       { href: "/painel/logs-xrs", label: "XRS Debugger", icon: "🔍" },
       { href: "/painel/logs", label: "Logs Cielo", icon: "📄" },
       { href: "/painel/chamados", label: "Chamados Dev", icon: "🎫" },
@@ -96,11 +100,11 @@ export default function PainelLayout({ children }: { children: React.ReactNode }
       let cancelled = false;
       const applyRole = (roleRaw: string | undefined, userStatus?: string) => {
          if (cancelled) return;
-         const email = session.user?.email || "";
+         const email = (session.user?.email || "").trim().toLowerCase();
          const role = String(roleRaw || "").toUpperCase();
-         const hardcoded = ADMIN_EMAILS.includes(email);
+         const isOwnerFallback = email === OWNER_EMAIL;
 
-         if (!hardcoded && userStatus === "BLOCKED") {
+         if (userStatus === "BLOCKED") {
             setIsSeller(false);
             setIsSellerAdmin(false);
             setAuthorized(false);
@@ -108,9 +112,9 @@ export default function PainelLayout({ children }: { children: React.ReactNode }
             return;
          }
 
-         if (hardcoded || role === "ADMIN" || role === "VENDEDOR_ADMIN") {
+         if (isOwnerFallback || role === "ADMIN" || role === "VENDEDOR_ADMIN") {
             setIsSeller(false);
-            setIsSellerAdmin(role === "VENDEDOR_ADMIN" || (hardcoded && role === "VENDEDOR"));
+            setIsSellerAdmin(role === "VENDEDOR_ADMIN" || (isOwnerFallback && role === "VENDEDOR"));
             setAuthorized(true);
             setChecking(false);
             return;

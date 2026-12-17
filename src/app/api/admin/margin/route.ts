@@ -1,26 +1,11 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
-import { getServerSession } from 'next-auth';
-import { authOptions } from '@/lib/authOptions';
+import { requireStepUp2FA } from '@/lib/security/twoFactor';
 
 const MARGIN_KEY = 'eto_margin_percent';
 const ZERO_MARGIN_KEY = 'eto_zero_excess_margin_percent';
 
-const ADMIN_EMAILS = [
-  "grupomercatta@gmail.com",
-  "matheus@grupomercatta.com.br",
-  "matheusconti@gmail.com",
-  "matheus@grupomercatta.com",
-  "admin@mercatta.com.br"
-];
 
-async function checkAdmin() {
-  const session = await getServerSession(authOptions);
-  if (!session?.user?.email) return false;
-  if (ADMIN_EMAILS.includes(session.user.email)) return true;
-  const dbUser = await prisma.user.findUnique({ where: { email: session.user.email } });
-  return (dbUser?.role === 'ADMIN' || dbUser?.role === 'VENDEDOR_ADMIN') && dbUser?.status !== 'BLOCKED';
-}
 
 export const dynamic = 'force-dynamic';
 const NO_STORE = { 'Cache-Control': 'no-store, max-age=0' };
@@ -112,11 +97,10 @@ function ptZeroPtPercentNotNull(val: number | null): boolean {
   return val !== null;
 }
 
-// POST — admin only
+// POST — admin only + Step-Up 2FA
 export async function POST(request: Request) {
-  if (!(await checkAdmin())) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const stepUpErr = await requireStepUp2FA(request, 'COMMERCIAL_WRITE', 'Alteração de margem ETO');
+  if (stepUpErr) return stepUpErr;
 
   try {
     const { country, percent, zeroExcessPercent } = await request.json();

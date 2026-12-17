@@ -1,26 +1,19 @@
 import { NextResponse } from 'next/server';
+import { checkAdmin } from '@/lib/checkAdmin';
 import prisma from '@/lib/prisma';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/authOptions';
 import { sendTestEmail, sendTransactionalEmail } from '@/lib/emailService';
 
-const ADMIN_EMAILS = ["grupomercatta@gmail.com", "matheus@grupomercatta.com.br", "matheusconti@gmail.com", "matheus@grupomercatta.com", "admin@mercatta.com.br"];
 
-async function checkAdmin() {
-   const session = await getServerSession(authOptions);
-   if (!session?.user?.email) return false;
-   if (ADMIN_EMAILS.includes(session.user.email)) return true;
-   const dbUser = await prisma.user.findUnique({ where: { email: session.user.email } });
-   return (dbUser?.role === 'ADMIN' || dbUser?.role === 'VENDEDOR_ADMIN') && dbUser?.status !== 'BLOCKED';
-}
 
 /** Sample data for preview tests — realistic values for each variable */
 const SAMPLE_DATA: Record<string, string> = {
-  NOME: 'Matheus',
-  SOBRENOME: 'Conti',
-  EMAIL: 'matheus@grupomercatta.com.br',
-  TELEFONE: '+55 (14) 99118-5157',
-  CPF: '285.858.148-70',
+  NOME: 'Cliente',
+  SOBRENOME: 'Exemplo',
+  EMAIL: 'contato@europcar.com.br',
+  TELEFONE: '+55 (11) 98765-4321',
+  CPF: '000.000.000-00',
   NUMERO_RESERVA: '1207138395',
   VALOR: '€ 383,74 (≈ R$ 2.373,73)',
   VALOR_TOTAL: '€ 383,74 (≈ R$ 2.373,73)',

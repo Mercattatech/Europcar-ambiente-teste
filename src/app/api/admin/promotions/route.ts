@@ -1,26 +1,24 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth";
-import { authOptions } from "@/lib/authOptions";
+import { checkAdmin } from '@/lib/checkAdmin';
 import prisma from "@/lib/prisma";
+import { ensurePromotionRulesColumn } from "@/lib/promotions/ensurePromotionRulesColumn";
+import { isForbiddenEtoCid, normalizePromotionRules } from "@/lib/promotions/poaPromotionEngine";
 export const dynamic = 'force-dynamic';
-
-const ADMIN_EMAILS = ["grupomercatta@gmail.com", "matheus@grupomercatta.com.br", "matheusconti@gmail.com", "matheus@grupomercatta.com"];
-
-async function checkAdmin() {
-   const session = await getServerSession(authOptions);
-   if (!session?.user?.email) return false;
-   if (ADMIN_EMAILS.includes(session.user.email)) return true;
-   const dbUser = await prisma.user.findUnique({ where: { email: session.user.email } });
-   return (dbUser?.role === 'ADMIN' || dbUser?.role === 'VENDEDOR_ADMIN') && dbUser?.status !== 'BLOCKED';
-}
 
 export async function GET() {
   try {
+    await ensurePromotionRulesColumn();
     const promotions = await prisma.promotion.findMany({
-       orderBy: { createdAt: "desc" }
+      orderBy: { createdAt: "desc" },
     });
-    return NextResponse.json(promotions);
+    return NextResponse.json(
+      promotions.map((p) => ({
+        ...p,
+        rules: normalizePromotionRules(p.rulesJson, { discountValue: p.discountValue, title: p.title }),
+      }))
+    );
   } catch (e) {
+    console.error("Error listing promotions:", e);
     return new NextResponse("Internal server error", { status: 500 });
   }
 }
@@ -31,23 +29,49 @@ export async function POST(req: Request) {
   }
 
   try {
+    await ensurePromotionRulesColumn();
     const json = await req.json();
-    const promotion = await prisma.promotion.create({
-       data: {
-          title: json.title,
-          subtitle: json.subtitle || null,
-          description: json.description,
-          discountValue: json.discountValue,
-          imageUrl: json.imageUrl,
-          contractID: json.contractID || null,
-          startDate: json.startDate ? new Date(json.startDate) : null,
-          endDate: json.endDate ? new Date(json.endDate) : null,
-          isActive: json.isActive !== undefined ? json.isActive : true,
-          status: json.status || "ACTIVE"
-       }
+    const cleanCid = json.contractID ? String(json.contractID).trim() : null;
+
+    if (cleanCid && isForbiddenEtoCid(cleanCid)) {
+      return NextResponse.json(
+        {
+          error: `O Contract ID ${cleanCid} é exclusivo da tarifa ETO (Pagar Agora). Promoções de CID aceitam apenas contratos POA (Pagar no Balcão).`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const discountVal =
+      json.discountValue !== undefined && json.discountValue !== null && json.discountValue !== ""
+        ? Number(json.discountValue)
+        : null;
+
+    const rules = normalizePromotionRules(json.rules ?? json.rulesJson, {
+      discountValue: discountVal,
+      title: json.title,
     });
 
-    return NextResponse.json(promotion);
+    const promotion = await prisma.promotion.create({
+      data: {
+        title: json.title,
+        subtitle: json.subtitle || null,
+        description: json.description,
+        discountValue: discountVal,
+        imageUrl: json.imageUrl || null,
+        contractID: cleanCid,
+        rulesJson: rules as any,
+        startDate: json.startDate ? new Date(json.startDate) : null,
+        endDate: json.endDate ? new Date(json.endDate) : null,
+        isActive: json.isActive !== undefined ? json.isActive : true,
+        status: json.status || "ACTIVE",
+      },
+    });
+
+    return NextResponse.json({
+      ...promotion,
+      rules,
+    });
   } catch (e: any) {
     console.error("Error creating promotion:", e);
     return new NextResponse("Internal server error", { status: 500 });

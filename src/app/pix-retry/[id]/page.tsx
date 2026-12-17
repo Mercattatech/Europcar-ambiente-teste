@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useParams } from "next/navigation";
+import CheckoutSecurityPopup from "@/components/checkout/CheckoutSecurityPopup";
 
 export default function PixRetryPage() {
   const params = useParams();
@@ -58,6 +59,9 @@ export default function PixRetryPage() {
           setPaid(true);
           setResNumber(data.resNumber || "");
           clearInterval(interval);
+          if (data.conversionToken && data.resNumber) {
+            try { sessionStorage.setItem(`europcar_conversion_tk_${data.resNumber}`, data.conversionToken); } catch {}
+          }
           // Redirect to thank you page
           const amt = pixData?.amount || 0;
           window.location.href = `/obrigado?res=${encodeURIComponent(data.resNumber || '')}&method=PIX&amount=${amt}`;
@@ -193,6 +197,8 @@ export default function PixRetryPage() {
           <p className="text-gray-400 text-xs">© {new Date().getFullYear()} Europcar Brasil · Todos os direitos reservados</p>
         </div>
       </div>
+
+      <CheckoutSecurityPopup paymentMethod="PIX" pixActive={Boolean(pixData && !paid)} />
     </div>
   );
 }

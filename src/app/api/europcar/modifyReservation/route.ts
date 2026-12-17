@@ -5,8 +5,14 @@ import { callXRS } from '@/lib/europcar/xrsClient';
 import { isValidXRSDate, isValidXRSTime } from '@/lib/europcar/validate';
 import { escapeXml } from '@/lib/europcar/xmlEscape';
 import { checkReservationAccess } from '@/lib/europcar/ownership';
+import { checkAdmin } from '@/lib/checkAdmin';
+import { requireStepUp2FA, verifyReservationActionToken } from '@/lib/security/twoFactor';
 import prisma from '@/lib/prisma';
 import { sendTransactionalEmail } from '@/lib/emailService';
+import { fetchXrsSnapshot } from '@/lib/email/xrsReservationSnapshot';
+import { getEquipmentMeta } from '@/lib/europcar/equipmentCatalog';
+import { isSnowChainsCharge } from '@/lib/europcar/paymentSplit';
+import { recordReservationEvent } from '@/lib/reservations/recordReservationEvent';
 export const dynamic = 'force-dynamic';
 
 export async function POST(request: Request) {
@@ -18,30 +24,73 @@ export async function POST(request: Request) {
       returnStationID, returnDate, returnTime,
       carCategory,
       flightNumber,
-      firstName, lastName
+      firstName, lastName,
+      email: guestEmail,
+      equipmentList,
+      allowRemoveEquipment,
     } = body;
 
     if (!resNumber) {
       return NextResponse.json({ error: 'resNumber é obrigatório para modificação' }, { status: 400 });
     }
 
-    // Admin bypass: skip ownership check when called from admin panel
-    const isAdminCall = request.headers.get('x-admin-modify') === 'true';
+    // Admin call: exige sessão Admin real no banco + Step-Up 2FA (nunca confiar apenas no header x-admin-modify)
+    const wantsAdminBypass = request.headers.get('x-admin-modify') === 'true';
+    let isAdminCall = false;
+
+    if (wantsAdminBypass) {
+      if (!(await checkAdmin())) {
+        return NextResponse.json({ error: 'Acesso administrativo não autorizado.' }, { status: 401 });
+      }
+      const stepUpErr = await requireStepUp2FA(request, 'RESERVATIONS_WRITE', `Modificação administrativa da reserva ${resNumber}`);
+      if (stepUpErr) return stepUpErr;
+      isAdminCall = true;
+    }
+
+    const localRes = await prisma.localReservation.findFirst({
+      where: { resNumber: String(resNumber) }
+    });
+    let existingCustomerData: any = {};
+    if (localRes?.customerData) {
+      try {
+        existingCustomerData = typeof localRes.customerData === 'string'
+          ? JSON.parse(localRes.customerData as string)
+          : localRes.customerData;
+      } catch { existingCustomerData = {}; }
+    }
 
     if (!isAdminCall) {
       const session = await getServerSession(authOptions);
-      if (!session?.user?.email) {
+      const rawGuestEmail = String(guestEmail || '').trim().toLowerCase();
+      if (!session?.user?.email && !rawGuestEmail) {
         return NextResponse.json({ error: 'Não autorizado' }, { status: 401 });
       }
-      const access = await checkReservationAccess(resNumber, { sessionEmail: session.user.email });
+      const access = await checkReservationAccess(resNumber, {
+        sessionEmail: session?.user?.email,
+        guestEmail: rawGuestEmail || undefined,
+      });
       if (!access.ok) {
         return NextResponse.json({ error: access.error }, { status: access.status });
       }
 
+      const ownerEmail = (session?.user?.email || rawGuestEmail).trim().toLowerCase();
+      const actionToken =
+        request.headers.get('x-reservation-2fa-token')?.trim() ||
+        String(body.reservationActionToken || '').trim();
+
+      if (!verifyReservationActionToken(actionToken, ownerEmail, resNumber)) {
+        return NextResponse.json(
+          {
+            error: 'Confirme o código de 6 dígitos enviado para seu e-mail antes de alterar a reserva.',
+            code: 'RESERVATION_2FA_REQUIRED',
+            resNumber,
+            email: ownerEmail,
+          },
+          { status: 428 }
+        );
+      }
+
       // Impedir modificação se o veículo já foi retirado, entregue ou cancelado
-      const localRes = await prisma.localReservation.findUnique({
-        where: { resNumber: String(resNumber) }
-      });
       if (localRes) {
         if (localRes.status === 'CHECKED_OUT' || localRes.operationalStatus === 'CO') {
           return NextResponse.json(
@@ -100,13 +149,90 @@ export async function POST(request: Request) {
     }
     const flightAttr = hasFlightChange ? ` flightNumber="${escapeXml(cleanFlight)}"` : '';
 
+    // Equipment additions / updates (merged safely with existing XRS equipment so prior extras aren't lost)
+    const hasEquipmentChange = Array.isArray(equipmentList) && equipmentList.length > 0;
+    let mergedEquipmentBlock = '';
+    const mergedEquipmentMeta = new Map<string, {
+      code: string;
+      qty: number;
+      name: string;
+      icon: string;
+      price: number;
+      priceBRL: number;
+      totalBRL: number;
+      currency: string;
+    }>();
+
+    if (hasEquipmentChange) {
+      const allowRemove = isAdminCall || allowRemoveEquipment === true;
+      const snapBefore = await fetchXrsSnapshot(String(resNumber));
+      const baseEqList = snapBefore?.equipment?.length
+        ? snapBefore.equipment
+        : (Array.isArray(existingCustomerData?.booking?.xrsEquipment) ? existingCustomerData.booking.xrsEquipment : []);
+
+      for (const existing of baseEqList) {
+        const code = String(existing?.code || '').trim().toUpperCase();
+        if (!code || isSnowChainsCharge({ code, descr: existing?.rawDescr || existing?.name })) continue;
+        const qty = Math.max(1, parseInt(String(existing?.qty || '1'), 10) || 1);
+        const meta = getEquipmentMeta(code, existing?.name || existing?.rawDescr);
+        mergedEquipmentMeta.set(code, {
+          code,
+          qty,
+          name: existing?.name || meta.name,
+          icon: existing?.icon || meta.icon,
+          price: Number(existing?.priceLocal ?? existing?.price ?? 0) || 0,
+          priceBRL: Number(existing?.priceBRL ?? 0) || 0,
+          totalBRL: Number(existing?.totalBRL ?? 0) || 0,
+          currency: String(existing?.currency || snapBefore?.quote?.currency || 'EUR'),
+        });
+      }
+
+      for (const item of equipmentList) {
+        const code = String(item?.code || '').trim().toUpperCase();
+        if (!/^[A-Z0-9-]{2,10}$/.test(code)) {
+          return NextResponse.json({ error: `Código de equipamento inválido: ${code || '(vazio)'}` }, { status: 400 });
+        }
+        const reqQty = Math.min(5, Math.max(0, Math.floor(Number(item?.qty ?? 0))));
+        const prev = mergedEquipmentMeta.get(code);
+
+        if (reqQty === 0) {
+          if (allowRemove) mergedEquipmentMeta.delete(code);
+          continue;
+        }
+        const finalQty = allowRemove ? reqQty : Math.max(prev?.qty || 0, reqQty);
+        const meta = getEquipmentMeta(code, item?.name || prev?.name);
+        mergedEquipmentMeta.set(code, {
+          code,
+          qty: finalQty,
+          name: String(item?.name || prev?.name || meta.name),
+          icon: String(item?.icon || prev?.icon || meta.icon),
+          price: Number(item?.price ?? item?.priceLocal ?? prev?.price ?? 0) || 0,
+          priceBRL: Number(item?.priceBRL ?? prev?.priceBRL ?? 0) || 0,
+          totalBRL: Number(item?.totalBRL ?? prev?.totalBRL ?? 0) || 0,
+          currency: String(item?.currency || prev?.currency || 'EUR'),
+        });
+      }
+
+      const eqLines = Array.from(mergedEquipmentMeta.values())
+        .filter((e) => e.qty > 0)
+        .map((e) => `        <equipment code="${escapeXml(e.code)}" qty="${escapeXml(String(e.qty))}"/>`)
+        .join('\n');
+      mergedEquipmentBlock = eqLines
+        ? `\n      <equipmentList>\n${eqLines}\n      </equipmentList>`
+        : (allowRemove ? `\n      <equipmentList/>` : '');
+    }
+
+    const driverFirstName = String(firstName || existingCustomerData?.nome || existingCustomerData?.firstName || 'Passageiro').trim();
+    const driverLastName = String(lastName || existingCustomerData?.sobrenome || existingCustomerData?.lastName || 'Europcar').trim();
+    const driverCountry = String(existingCustomerData?.paisEmissao || existingCustomerData?.booking?.driverCountry || 'BR').trim().toUpperCase() || 'BR';
+
     const xmlRequest = `<?xml version="1.0" encoding="UTF-8"?>
 <message>
   <serviceRequest serviceCode="modifyReservation">
     <serviceParameters>
-      <reservation resNumber="${escapeXml(resNumber)}"${carCategoryAttr}${flightAttr}>${checkoutBlock}${checkinBlock}
+      <reservation resNumber="${escapeXml(resNumber)}"${carCategoryAttr}${flightAttr}>${checkoutBlock}${checkinBlock}${mergedEquipmentBlock}
       </reservation>
-      <driver countryOfResidence="BR" firstName="${escapeXml(firstName || 'Passageiro')}" lastName="${escapeXml(lastName || 'Europcar')}" title="MR"/>
+      <driver countryOfResidence="${escapeXml(driverCountry)}" firstName="${escapeXml(driverFirstName)}" lastName="${escapeXml(driverLastName)}" title="MR"/>
     </serviceParameters>
   </serviceRequest>
 </message>`;
@@ -181,17 +307,57 @@ export async function POST(request: Request) {
             if (cleanFlight) cd.flightNumber = cleanFlight;
             else delete cd.flightNumber;
           }
+          if (hasEquipmentChange) {
+            if (!cd.booking) cd.booking = {};
+            cd.booking.xrsEquipment = Array.from(mergedEquipmentMeta.values()).map((e) => ({
+              code: e.code,
+              qty: e.qty,
+              name: e.name,
+              icon: e.icon,
+              price: e.price,
+              priceBRL: e.priceBRL,
+              totalBRL: e.totalBRL,
+              currency: e.currency,
+            }));
+          }
           // Grava como string JSON — mesmo formato usado no resto do sistema (bookReservation, sync-pix...).
           // Gravar o objeto direto fazia /api/reservas/user falhar no JSON.parse e a reserva sumia do login do cliente.
-          await prisma.localReservation.update({
+          const updatedRes = await prisma.localReservation.update({
             where: { id: localRes.id },
             data: { customerData: JSON.stringify(cd), updatedAt: new Date() }
           });
 
+          const modChanges: string[] = [];
+          if (pickupDate || returnDate || pickupTime || returnTime) modChanges.push('datas/horários');
+          if (pickupStationID || returnStationID) modChanges.push('estações');
+          if (carCategory) modChanges.push('categoria');
+          if (hasFlightChange) modChanges.push('voo');
+          if (hasEquipmentChange) modChanges.push('extras/acessórios');
+
+          recordReservationEvent({
+            reservation: updatedRes,
+            eventType: 'ALTERADA',
+            source: 'MODIFY_API',
+            previousStatus: localRes.status,
+            newStatus: updatedRes.status,
+            previousOpStatus: localRes.operationalStatus,
+            newOpStatus: updatedRes.operationalStatus,
+            reason: `Alteração via ${isAdminCall ? 'painel' : 'site'}: ${modChanges.join(', ') || 'dados da reserva'}`,
+            metadata: {
+              changes: modChanges,
+              pickupDate: cd.booking?.pickupDate || null,
+              returnDate: cd.booking?.returnDate || null,
+              pickupStation: cd.booking?.pickupStation || null,
+              returnStation: cd.booking?.returnStation || null,
+              carCategory: cd.booking?.car?.carCategoryCode || null,
+              flightNumber: cd.flightNumber || null,
+              equipmentCount: Array.isArray(cd.booking?.xrsEquipment) ? cd.booking.xrsEquipment.length : 0,
+            },
+          }).catch(() => {});
+
           // Send modification email
           if (cd.email) {
             // XML da reserva no XRS (fonte da verdade): proteções/acessórios contratados + câmbio
-            const { fetchXrsSnapshot } = await import('@/lib/email/xrsReservationSnapshot');
             const { buildReservationEmailVars } = await import('@/lib/email/reservationEmailVars');
             const xrsSnap = await fetchXrsSnapshot(resNumber);
             const { vars: modVars } = buildReservationEmailVars({
@@ -221,10 +387,21 @@ export async function POST(request: Request) {
             : localRes.customerData;
           if (cleanFlight) cd.flightNumber = cleanFlight;
           else delete cd.flightNumber;
-          await prisma.localReservation.update({
+          const updatedRes = await prisma.localReservation.update({
             where: { id: localRes.id },
             data: { customerData: JSON.stringify(cd), updatedAt: new Date() }
           });
+          recordReservationEvent({
+            reservation: updatedRes,
+            eventType: 'ALTERADA',
+            source: 'MODIFY_API',
+            previousStatus: localRes.status,
+            newStatus: updatedRes.status,
+            previousOpStatus: localRes.operationalStatus,
+            newOpStatus: updatedRes.operationalStatus,
+            reason: 'Alteração de número de voo (salvo localmente)',
+            metadata: { flightNumber: cleanFlight || null, savedLocally: true },
+          }).catch(() => {});
           return NextResponse.json({
             success: true,
             warning: 'O XRS da Europcar bloqueia alteração remota nesta reserva (reserva fechada/voucher), mas o número do voo foi salvo com sucesso no sistema local.',
@@ -240,6 +417,7 @@ export async function POST(request: Request) {
       success: !hasError,
       returnCode,
       error: hasError ? errorMsg : undefined,
+      ...(hasEquipmentChange && !hasError ? { updatedEquipment: Array.from(mergedEquipmentMeta.values()) } : {}),
       raw: xrsResponse
     });
 

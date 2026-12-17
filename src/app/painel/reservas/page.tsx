@@ -2,6 +2,7 @@
 
 import { useState, useEffect, Fragment } from "react";
 import { computeReservationMetrics } from "@/lib/europcar/reservationMetrics";
+import { EQUIPMENT_CATALOG, QUICK_ADD_EQUIPMENT_CODES, getEquipmentMeta } from "@/lib/europcar/equipmentCatalog";
 import { listContractedProtections, isZeroExcessBooking } from "@/lib/europcar/protectionSummary";
 import StationCode from "@/components/admin/StationCode";
 
@@ -90,9 +91,14 @@ function getTimeOptions(current?: string) {
    return TIME_OPTIONS_24H;
 }
 
+const PAGE_SIZE = 15;
+
 export default function PainelReservas() {
    const [reservations, setReservations] = useState<any[]>([]);
    const [loading, setLoading] = useState(true);
+   const [page, setPage] = useState(1);
+   const [totalCount, setTotalCount] = useState(0);
+   const [totalPages, setTotalPages] = useState(1);
    const [statusFilter, setStatusFilter] = useState("ALL");
    const [opStatusFilter, setOpStatusFilter] = useState("ALL");
    const [search, setSearch] = useState("");
@@ -113,6 +119,11 @@ export default function PainelReservas() {
    }>({ pickupDate: '', pickupTime: '1000', pickupStationID: '', returnDate: '', returnTime: '1000', returnStationID: '', carCategory: '', flightNumber: '' });
    const [adminModifying, setAdminModifying] = useState(false);
    const [adminModifyMsg, setAdminModifyMsg] = useState('');
+   const [adminExtrasLoading, setAdminExtrasLoading] = useState(false);
+   const [adminExtrasList, setAdminExtrasList] = useState<any[]>([]);
+   const [adminExtrasQty, setAdminExtrasQty] = useState<Record<string, number>>({});
+   const [adminExtrasOrigQty, setAdminExtrasOrigQty] = useState<Record<string, number>>({});
+   const [adminQuickExtraCode, setAdminQuickExtraCode] = useState<string>('CSB');
    const [resendingEmail, setResendingEmail] = useState<string | null>(null);
    const [emailPreview, setEmailPreview] = useState<any | null>(null);
    const [selectedCurrency, setSelectedCurrency] = useState<string>('BRL');
@@ -594,28 +605,36 @@ export default function PainelReservas() {
       }
    };
 
-   const fetchReservations = async () => {
+   const fetchReservations = async (targetPage?: number) => {
+      const currentPage = targetPage ?? page;
       setLoading(true);
       try {
          const params = new URLSearchParams();
+         params.set("page", String(currentPage));
+         params.set("limit", String(PAGE_SIZE));
          if (statusFilter !== "ALL") params.set("status", statusFilter);
          if (search) params.set("search", search);
          if (startDate) params.set("startDate", startDate);
          if (endDate) params.set("endDate", endDate);
-         if (opStatusFilter !== "ALL" && opStatusFilter !== "ACTIVE" && opStatusFilter !== "DONE") {
+         if (opStatusFilter !== "ALL") {
             params.set("operationalStatus", opStatusFilter);
          }
-         const res = await fetch(`/api/admin/reservations?${params}`);
+         const res = await fetch(`/api/admin/reservations?${params}`, { cache: "no-store" });
          const data = await res.json();
-         let items = Array.isArray(data) ? data : [];
-
-         if (opStatusFilter === "ACTIVE") {
-            items = items.filter((r: any) => ["R", "S", "CF"].includes(r.operationalStatus || "R"));
-         } else if (opStatusFilter === "DONE") {
-            items = items.filter((r: any) => ["CC", "CP", "CO", "TD", "NS"].includes(r.operationalStatus || ""));
+         if (data && Array.isArray(data.items)) {
+            const respTotal = Number(data.total) || 0;
+            const respPages = Math.max(1, Number(data.totalPages) || 1);
+            setReservations(data.items);
+            setTotalCount(respTotal);
+            setTotalPages(respPages);
+            setPage(Math.min(Number(data.page) || currentPage, respPages));
+         } else {
+            const items = Array.isArray(data) ? data : [];
+            setReservations(items);
+            setTotalCount(items.length);
+            setTotalPages(1);
+            setPage(1);
          }
-
-         setReservations(items);
       } catch (e) {
          console.error(e);
       } finally {
@@ -623,11 +642,24 @@ export default function PainelReservas() {
       }
    };
 
-   useEffect(() => { fetchReservations(); }, [statusFilter, opStatusFilter, startDate, endDate]);
+   useEffect(() => {
+      setPage(1);
+      setExpandedRow(null);
+      fetchReservations(1);
+   }, [statusFilter, opStatusFilter, startDate, endDate]);
 
    const handleSearch = (e: React.FormEvent) => {
       e.preventDefault();
-      fetchReservations();
+      setPage(1);
+      setExpandedRow(null);
+      fetchReservations(1);
+   };
+
+   const handlePageChange = (nextPage: number) => {
+      if (loading || nextPage < 1 || nextPage > totalPages || nextPage === page) return;
+      setPage(nextPage);
+      setExpandedRow(null);
+      fetchReservations(nextPage);
    };
 
    const handleChangeStatus = async (id: string, newStatus: string) => {
@@ -748,6 +780,28 @@ export default function PainelReservas() {
          flightNumber: parsed?.flightNumber || '',
       });
       setAdminModifyMsg('');
+      setAdminExtrasList([]);
+      setAdminExtrasQty({});
+      setAdminExtrasOrigQty({});
+      if (res?.resNumber) {
+         setAdminExtrasLoading(true);
+         fetch('/api/europcar/reservationExtras', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ resNumber: res.resNumber }),
+         })
+            .then(r => r.json())
+            .then(d => {
+               const items: any[] = d?.availableEquipment || [];
+               setAdminExtrasList(items);
+               const qtyMap: Record<string, number> = {};
+               for (const it of items) qtyMap[it.code] = it.currentQty || 0;
+               setAdminExtrasQty(qtyMap);
+               setAdminExtrasOrigQty(qtyMap);
+            })
+            .catch(() => {})
+            .finally(() => setAdminExtrasLoading(false));
+      }
    };
 
    const handleAdminModify = async () => {
@@ -808,6 +862,26 @@ export default function PainelReservas() {
          const newFlight = adminModifyData.flightNumber.trim().toUpperCase();
          if (newFlight !== origFlight) {
             payload.flightNumber = newFlight;
+         }
+
+         const hasChangedExtras = Object.keys({ ...adminExtrasOrigQty, ...adminExtrasQty }).some(
+            (code) => (adminExtrasQty[code] || 0) !== (adminExtrasOrigQty[code] || 0)
+         );
+         if (hasChangedExtras) {
+            payload.allowRemoveEquipment = true;
+            payload.equipmentList = Object.keys({ ...adminExtrasOrigQty, ...adminExtrasQty }).map((code) => {
+               const item = adminExtrasList.find((it) => it.code === code);
+               return {
+                  code,
+                  qty: adminExtrasQty[code] || 0,
+                  name: item?.name,
+                  icon: item?.icon,
+                  price: item?.priceLocal || 0,
+                  priceBRL: item?.priceBRL || 0,
+                  totalBRL: item?.totalBRL || 0,
+                  currency: item?.currency || 'EUR',
+               };
+            });
          }
 
          const res = await fetch('/api/europcar/modifyReservation', {
@@ -1248,8 +1322,8 @@ export default function PainelReservas() {
 
          {/* ── Admin Modify Modal ── */}
          {modifyModal && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm" onClick={() => setModifyModal(null)}>
-               <div className="bg-gray-900 border border-blue-800/40 rounded-2xl p-6 max-w-lg w-full mx-4 shadow-2xl" onClick={e => e.stopPropagation()}>
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4" onClick={() => setModifyModal(null)}>
+               <div className="bg-gray-900 border border-blue-800/40 rounded-2xl p-6 max-w-xl w-full max-h-[90vh] overflow-y-auto shadow-2xl" onClick={e => e.stopPropagation()}>
                   <div className="flex items-center gap-3 mb-5">
                      <div className="w-10 h-10 rounded-full bg-blue-900/40 flex items-center justify-center shrink-0">
                         <svg className="w-5 h-5 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1312,6 +1386,81 @@ export default function PainelReservas() {
                            <label className="block text-[10px] font-medium text-gray-400 mb-1">Número do voo</label>
                            <input type="text" value={adminModifyData.flightNumber} onChange={e => setAdminModifyData(p => ({ ...p, flightNumber: e.target.value.toUpperCase().replace(/\s/g, '') }))} maxLength={8} placeholder="Ex: LA3212" className="w-full bg-gray-800 border border-gray-700 rounded-lg px-2 py-2 text-white text-xs font-mono uppercase focus:outline-none focus:border-blue-500 transition-colors" />
                            {!modifyModal.parsed?.flightNumber && <p className="text-[10px] text-gray-500 mt-1">Nenhum voo informado na reserva</p>}
+                        </div>
+                     </div>
+
+                     {/* Extras / Equipamentos (Pagos no Destino) */}
+                     <div className="pt-3 border-t border-gray-800 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                           <p className="text-[10px] font-bold text-amber-400 uppercase tracking-wider">Extras / Equipamentos (Pagos no Balcão)</p>
+                           {adminExtrasLoading && <span className="text-[10px] text-gray-400">Consultando XRS...</span>}
+                        </div>
+                        {adminExtrasList.length > 0 && (
+                           <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                              {adminExtrasList.map((it: any) => {
+                                 const qty = adminExtrasQty[it.code] ?? it.currentQty ?? 0;
+                                 return (
+                                    <div key={it.code} className="flex items-center justify-between gap-2 bg-gray-800/60 border border-gray-700/60 rounded-lg px-2.5 py-1.5 text-xs">
+                                       <div className="min-w-0 flex-1">
+                                          <p className="text-white font-semibold truncate">
+                                             {it.icon || '📦'} {it.name} <span className="text-[10px] font-mono text-gray-400">({it.code})</span>
+                                          </p>
+                                          <p className="text-[10px] text-emerald-400">
+                                             {it.totalLocal > 0 ? `${it.currency} ${Number(it.totalLocal).toFixed(2).replace('.', ',')}` : 'Valor no balcão'}
+                                             {it.currentQty > 0 ? ` · Atual no XRS: ${it.currentQty}x` : ''}
+                                          </p>
+                                       </div>
+                                       <div className="flex items-center gap-1.5 shrink-0">
+                                          <button
+                                             type="button"
+                                             disabled={qty <= 0}
+                                             onClick={() => setAdminExtrasQty(p => ({ ...p, [it.code]: Math.max(0, (p[it.code] ?? 0) - 1) }))}
+                                             className="w-6 h-6 rounded bg-gray-700 hover:bg-gray-600 disabled:opacity-35 text-white font-bold text-xs"
+                                          >−</button>
+                                          <span className="w-5 text-center font-mono font-bold text-white">{qty}</span>
+                                          <button
+                                             type="button"
+                                             disabled={qty >= (it.maxQty || 3)}
+                                             onClick={() => setAdminExtrasQty(p => ({ ...p, [it.code]: Math.min(it.maxQty || 3, (p[it.code] ?? 0) + 1) }))}
+                                             className="w-6 h-6 rounded bg-[#008d36] hover:bg-[#007530] disabled:opacity-35 text-white font-bold text-xs"
+                                          >+</button>
+                                       </div>
+                                    </div>
+                                 );
+                              })}
+                           </div>
+                        )}
+                        <div className="flex items-center gap-2 pt-1">
+                           <select
+                              value={adminQuickExtraCode}
+                              onChange={e => setAdminQuickExtraCode(e.target.value)}
+                              className="flex-1 bg-gray-800 border border-gray-700 rounded-lg px-2 py-1.5 text-white text-xs focus:outline-none focus:border-blue-500"
+                           >
+                              {QUICK_ADD_EQUIPMENT_CODES.map((code) => {
+                                 const meta = EQUIPMENT_CATALOG[code] || getEquipmentMeta(code);
+                                 return (
+                                    <option key={code} value={code}>
+                                       {code} — {meta.name}
+                                    </option>
+                                 );
+                              })}
+                           </select>
+                           <button
+                              type="button"
+                              onClick={() => {
+                                 const code = adminQuickExtraCode;
+                                 const meta = getEquipmentMeta(code);
+                                 setAdminExtrasList((prev) =>
+                                    prev.some((it) => it.code === code)
+                                       ? prev
+                                       : [...prev, { code, name: meta.name, icon: meta.icon, maxQty: meta.maxQty, currentQty: 0, priceLocal: 0, totalLocal: 0, priceBRL: 0, totalBRL: 0, currency: 'EUR' }]
+                                 );
+                                 setAdminExtrasQty((p) => ({ ...p, [code]: Math.min(meta.maxQty || 3, (p[code] || 0) + 1) }));
+                              }}
+                              className="px-2.5 py-1.5 bg-amber-600/80 hover:bg-amber-500 text-white font-bold rounded-lg text-xs shrink-0"
+                           >
+                              + Incluir item
+                           </button>
                         </div>
                      </div>
                   </div>
@@ -2000,11 +2149,12 @@ export default function PainelReservas() {
          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="bg-gray-900 border border-gray-800 rounded-xl p-3.5">
                <p className="text-[10px] font-bold text-gray-400 uppercase">Reservas Filtradas</p>
-               <p className="text-xl font-black text-white mt-0.5">{reservations.length}</p>
+               <p className="text-xl font-black text-white mt-0.5">{totalCount}</p>
                <p className="text-[10px] text-gray-500 mt-0.5">
-                  <span className="text-emerald-400 font-bold">{activeList.length}</span> ativas
+                  <span className="text-emerald-400 font-bold">{activeList.length}</span> ativas nesta pág.
                   {pendingPixList.length > 0 && <> · <span className="text-amber-400 font-bold">{pendingPixList.length}</span> pend.</>}
                   {cancelledList.length > 0 && <> · <span className="text-red-400 font-bold">{cancelledList.length}</span> canc.</>}
+                  {totalPages > 1 && <> · Pág. {page}/{totalPages}</>}
                </p>
             </div>
             <div className="bg-gray-900 border border-emerald-900/30 rounded-xl p-3.5">
@@ -2080,9 +2230,23 @@ export default function PainelReservas() {
                                     <div className="font-black text-white text-base font-mono">{res.resNumber}</div>
                                  ) : (
                                     <div className="space-y-1">
-                                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-600/40">
-                                          ✍️ Manual (Sem GW)
-                                       </span>
+                                       {parsed?.isManual || String(res.merchantOrderId || "").startsWith("MANUAL-") ? (
+                                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-600/40">
+                                             ✍️ Manual (Sem GW)
+                                          </span>
+                                       ) : res.status === "PENDING_PIX" ? (
+                                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-yellow-500/20 text-yellow-300 border border-yellow-600/40">
+                                             ⏳ Aguardando PIX
+                                          </span>
+                                       ) : parsed?.paymentMethod === "PIX" ? (
+                                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-gray-700/60 text-gray-300 border border-gray-600/50">
+                                             📱 PIX Não Pago
+                                          </span>
+                                       ) : (
+                                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-600/40">
+                                             ⚠️ Sem Nº GW
+                                          </span>
+                                       )}
                                     </div>
                                  )}
                                  <div className="text-[10px] text-gray-500 font-mono mt-0.5">{res.merchantOrderId}</div>
@@ -2567,6 +2731,69 @@ export default function PainelReservas() {
                   )}
                </table>
             </div>
+            {!loading && totalCount > 0 && (() => {
+               const startItem = (page - 1) * PAGE_SIZE + 1;
+               const endItem = Math.min(totalCount, (page - 1) * PAGE_SIZE + reservations.length);
+               const pageNumbers: Array<number | "..."> = [];
+               const winStart = Math.max(1, page - 2);
+               const winEnd = Math.min(totalPages, page + 2);
+               if (winStart > 1) {
+                  pageNumbers.push(1);
+                  if (winStart > 2) pageNumbers.push("...");
+               }
+               for (let p = winStart; p <= winEnd; p++) pageNumbers.push(p);
+               if (winEnd < totalPages) {
+                  if (winEnd < totalPages - 1) pageNumbers.push("...");
+                  pageNumbers.push(totalPages);
+               }
+               return (
+                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 px-4 py-3.5 border-t border-gray-800 bg-gray-900/80 text-xs text-gray-400">
+                     <span>
+                        Mostrando <strong className="text-white">{startItem}–{endItem}</strong> de{" "}
+                        <strong className="text-white">{totalCount}</strong> reservas (últimas {PAGE_SIZE} por página)
+                     </span>
+                     {totalPages > 1 && (
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                           <button
+                              type="button"
+                              onClick={() => handlePageChange(page - 1)}
+                              disabled={page <= 1 || loading}
+                              className="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 font-bold border border-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                           >
+                              Anterior
+                           </button>
+                           {pageNumbers.map((item, idx) =>
+                              item === "..." ? (
+                                 <span key={`ellipsis-${idx}`} className="px-1.5 text-gray-500">…</span>
+                              ) : (
+                                 <button
+                                    key={`page-${item}`}
+                                    type="button"
+                                    onClick={() => handlePageChange(item)}
+                                    disabled={loading}
+                                    className={`min-w-[32px] px-2.5 py-1.5 rounded-lg font-bold border transition-colors ${
+                                       item === page
+                                          ? "bg-green-600 border-green-500 text-white"
+                                          : "bg-gray-800 hover:bg-gray-700 border-gray-700 text-gray-300"
+                                    }`}
+                                 >
+                                    {item}
+                                 </button>
+                              )
+                           )}
+                           <button
+                              type="button"
+                              onClick={() => handlePageChange(page + 1)}
+                              disabled={page >= totalPages || loading}
+                              className="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 font-bold border border-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                           >
+                              Próxima
+                           </button>
+                        </div>
+                     )}
+                  </div>
+               );
+            })()}
          </div>
       </div>
    );

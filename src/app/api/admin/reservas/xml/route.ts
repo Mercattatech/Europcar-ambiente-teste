@@ -10,18 +10,22 @@ export const dynamic = 'force-dynamic';
  * Restringir a busca a elas evita varrer os milhares de logs gigantes de
  * getMultipleRates / getCarCategories / getStation (causa da lentidão).
  */
-const RESERVATION_ACTIONS = [
+const MUTATION_ACTIONS = [
   'bookReservation',
   'modifyReservation',
   'cancelReservation',
-  'search.searchbyid',
-  'readBooking',
-  'createDriver',
   'createVoucher',
 ];
 
+const READ_ACTIONS = [
+  'search.searchbyid',
+  'readBooking',
+  'createDriver',
+];
+
 /** Janela de busca no histórico (dias). */
-const LOG_WINDOW_DAYS = 180;
+const MUTATION_WINDOW_DAYS = 365;
+const READ_WINDOW_DAYS = 180;
 
 /**
  * POST /api/admin/reservas/xml
@@ -58,30 +62,56 @@ export async function POST(req: Request) {
         { xmlRequest: { contains: t } },
         { xmlResponse: { contains: t } },
       ]);
-      const since = new Date(Date.now() - LOG_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+      const mutationSince = new Date(Date.now() - MUTATION_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+      const readSince = new Date(Date.now() - READ_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+      const selectFields = {
+        id: true,
+        action: true,
+        sourceFile: true,
+        endpoint: true,
+        xmlRequest: true,
+        xmlResponse: true,
+        httpStatus: true,
+        durationMs: true,
+        hasError: true,
+        createdAt: true,
+      } as const;
 
       try {
-        return await prisma.logXRS.findMany({
-          where: {
-            action: { in: RESERVATION_ACTIONS },
-            createdAt: { gte: since },
-            OR: textConditions,
-          },
-          orderBy: { createdAt: 'desc' },
-          take: 15,
-          select: {
-            id: true,
-            action: true,
-            sourceFile: true,
-            endpoint: true,
-            xmlRequest: true,
-            xmlResponse: true,
-            httpStatus: true,
-            durationMs: true,
-            hasError: true,
-            createdAt: true,
-          },
-        });
+        // Busca ações críticas de escrita (bookReservation/modifyReservation/cancelReservation/createVoucher)
+        // separadamente das leituras (search.searchbyid) para que dezenas de sincronizações nunca expulsem a emissão original.
+        const [mutationLogs, readLogs] = await Promise.all([
+          prisma.logXRS.findMany({
+            where: {
+              action: { in: MUTATION_ACTIONS },
+              createdAt: { gte: mutationSince },
+              OR: textConditions,
+            },
+            orderBy: { createdAt: 'desc' },
+            take: 30,
+            select: selectFields,
+          }),
+          prisma.logXRS.findMany({
+            where: {
+              action: { in: READ_ACTIONS },
+              createdAt: { gte: readSince },
+              OR: textConditions,
+            },
+            orderBy: { createdAt: 'desc' },
+            take: 25,
+            select: selectFields,
+          }),
+        ]);
+
+        const seen = new Set<string>();
+        const merged = [];
+        for (const item of [...mutationLogs, ...readLogs]) {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          merged.push(item);
+        }
+        merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        return merged;
       } catch (logErr) {
         console.warn('[reservas/xml] Falha ao consultar LogXRS:', logErr);
         return [];

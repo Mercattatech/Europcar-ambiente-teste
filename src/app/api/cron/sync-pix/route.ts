@@ -4,6 +4,10 @@ import { sendReservationConfirmationEmail } from '@/lib/email/sendReservationCon
 import { ensureGuestAccountAndWelcome } from '@/lib/guestAccount';
 import { acquirePixLock, releasePixLock } from '@/lib/pixLock';
 import { executeXRSBooking } from '@/lib/europcar/bookXRS';
+import { ensureXrsNetColumns } from '@/lib/commissions/ensureXrsNetColumns';
+import { parseConsentState, getDefaultRestrictiveConsent } from '@/lib/tracking/consent';
+import { dispatchReservationOutcome } from '@/lib/tracking/dispatcher';
+import { recordReservationEvent } from '@/lib/reservations/recordReservationEvent';
 
 export const dynamic = 'force-dynamic';
 
@@ -88,6 +92,7 @@ export async function GET() {
                   let resNumber = reserva.merchantOrderId;
                   let isBookingOnRequest = false;
                   let xrsStatus = 'S';
+                  let xrsNetData: any = null;
                   try {
                      const xrsRes = await executeXRSBooking({
                          bookingData: parsedData.booking,
@@ -101,21 +106,83 @@ export async function GET() {
                         resNumber = xrsRes.resNumber;
                         isBookingOnRequest = !!xrsRes.isOnRequest;
                         xrsStatus = xrsRes.xrsStatusCode || (isBookingOnRequest ? 'R' : 'S');
+                        xrsNetData = xrsRes.xrsNetData || null;
                      }
                   } catch (e: any) {
                      console.error("SYNC-PIX: Error executing XRS Booking", e.message);
                   }
 
-                  const updatedCustomerData = { ...parsedData, paymentMethod: 'PIX', cieloPaymentId: paymentId };
-                  await prisma.localReservation.update({
+                  const updatedCustomerData = {
+                     ...parsedData,
+                     paymentMethod: 'PIX',
+                     cieloPaymentId: paymentId,
+                     cieloPaymentStatus: Number(cieloJson.Payment.Status ?? 2),
+                     isSandbox: cieloConfig.isSandbox === true,
+                  };
+                  await ensureXrsNetColumns().catch(() => {});
+                  const updatedReserva = await prisma.localReservation.update({
                      where: { id: reserva.id },
                      data: {
                         resNumber,
                         status: isBookingOnRequest ? 'ON_REQUEST' : 'CONFIRMED_PREPAID',
                         operationalStatus: xrsStatus,
                         customerData: JSON.stringify(updatedCustomerData),
+                        ...(xrsNetData || {}),
                      }
                   });
+
+                  recordReservationEvent({
+                    reservation: updatedReserva,
+                    eventType: 'PIX_PAGO',
+                    source: 'CRON_SYNC_PIX',
+                    previousStatus: reserva.status,
+                    newStatus: updatedReserva.status,
+                    previousOpStatus: reserva.operationalStatus,
+                    newOpStatus: xrsStatus,
+                    eventKey: `pix_pago:${reserva.id}`,
+                    reason: isBookingOnRequest ? 'PIX confirmado pelo cron (On-Request)' : 'PIX confirmado pelo cron e emitido no XRS',
+                  }).catch(() => {});
+
+                  // Tracking Enterprise PIX sincronizado via cron (idempotente via merchantOrderId)
+                  try {
+                     const attrRec = await prisma.trackingAttribution.findFirst({
+                        where: { merchantOrderId: reserva.merchantOrderId },
+                     }).catch(() => null);
+                     if (attrRec && resNumber) {
+                        await prisma.trackingAttribution.update({
+                           where: { id: attrRec.id },
+                           data: { resNumber },
+                        }).catch(() => {});
+                     }
+                     await dispatchReservationOutcome({
+                        resNumber,
+                        merchantOrderId: reserva.merchantOrderId,
+                        sessionId: attrRec?.sessionId || parsedData?.journeySessionId || null,
+                        paymentMethod: 'PIX',
+                        cieloPaymentStatus: Number(cieloJson.Payment.Status ?? 2),
+                        reservationStatus: isBookingOnRequest ? 'ON_REQUEST' : 'CONFIRMED_PREPAID',
+                        operationalStatus: xrsStatus,
+                        amountInCents: cieloJson.Payment.Amount ?? reserva.amountInCents,
+                        isSandbox: cieloConfig.isSandbox === true,
+                        bookingData: parsedData.booking,
+                        customerData: updatedCustomerData,
+                        paymentSplit: parsedData.paymentSplit || parsedData.booking?.paymentSplit,
+                        consent: attrRec?.consentSnapshot
+                           ? parseConsentState(attrRec.consentSnapshot)
+                           : getDefaultRestrictiveConsent(),
+                        attribution: attrRec
+                           ? {
+                                firstTouch: attrRec.firstTouch as any,
+                                lastTouch: attrRec.lastTouch as any,
+                                fbp: attrRec.fbp || undefined,
+                                fbc: attrRec.fbc || undefined,
+                                gaClientId: attrRec.gaClientId || undefined,
+                             }
+                           : undefined,
+                     });
+                  } catch (trackErr: any) {
+                     console.warn('[sync-pix] Falha isolada de tracking:', trackErr?.message);
+                  }
 
                   // Disparar Email — mesmas variáveis dos demais fluxos (inclui proteções/franquias e
                   // acessórios; antes este cron enviava LISTA_PROTECOES/LISTA_EXTRAS vazias).
@@ -146,7 +213,7 @@ export async function GET() {
                            SOBRENOME: parsedData.sobrenome || '',
                            NUMERO_RESERVA: resNumber,
                            VALOR_TOTAL: totalBRL,
-                           CARRO: booking.car?.carCategoryName || booking.car?.name || '',
+                           CARRO: booking.car?.carCategorySample || booking.selectedCarName || booking.car?.carCategoryName || booking.car?.name || '',
                            DATA_RETIRADA: booking.pickupDate || '',
                            DATA_DEVOLUCAO: booking.returnDate || '',
                            LOCAL_RETIRADA: booking.pickupStation || '',
@@ -194,7 +261,7 @@ export async function GET() {
                         NUMERO_RESERVA: reserva.merchantOrderId || '',
                         VALOR_TOTAL: totalBRL,
                         LINK_RETRY_PIX: retryLink,
-                        CARRO: booking.car?.carCategoryName || booking.car?.name || '',
+                        CARRO: booking.car?.carCategorySample || booking.selectedCarName || booking.car?.carCategoryName || booking.car?.name || '',
                         DATA_RETIRADA: booking.pickupDate || '',
                         DATA_DEVOLUCAO: booking.returnDate || '',
                         LOCAL_RETIRADA: booking.pickupStation || '',
