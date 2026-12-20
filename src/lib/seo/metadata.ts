@@ -1,5 +1,7 @@
 import type { Metadata } from 'next';
-import { SITE_CANONICAL_URL, getAbsoluteCanonicalUrl } from './config';
+import { FACEBOOK_APP_ID, SITE_CANONICAL_URL, getAbsoluteCanonicalUrl } from './config';
+
+export { FACEBOOK_APP_ID };
 
 export const SITE_NAME = 'Europcar Brasil';
 export const DEFAULT_OG_TITLE = 'Aluguel de Carros no Brasil e Exterior | Europcar';
@@ -193,6 +195,7 @@ export function buildPageMetadata(opts: BuildPageMetadataOptions): Metadata {
       description: resolvedOgDescription,
       images: [{ url: resolvedImage.url, alt: resolvedImage.alt }],
     },
+    ...(FACEBOOK_APP_ID ? { facebook: { appId: FACEBOOK_APP_ID } } : {}),
   };
 }
 
@@ -229,6 +232,7 @@ export function buildPrivatePageMetadata(opts: BuildPrivatePageMetadataOptions):
       description: DEFAULT_OG_DESCRIPTION,
       images: [{ url: DEFAULT_OG_IMAGE_DESCRIPTOR.url, alt: DEFAULT_OG_IMAGE_DESCRIPTOR.alt }],
     },
+    ...(FACEBOOK_APP_ID ? { facebook: { appId: FACEBOOK_APP_ID } } : {}),
   };
 }
 
@@ -254,4 +258,5 @@ export const DEFAULT_ROOT_METADATA: Metadata = {
     description: DEFAULT_OG_DESCRIPTION,
     images: [{ url: DEFAULT_OG_IMAGE_DESCRIPTOR.url, alt: DEFAULT_OG_IMAGE_DESCRIPTOR.alt }],
   },
+  ...(FACEBOOK_APP_ID ? { facebook: { appId: FACEBOOK_APP_ID } } : {}),
 };

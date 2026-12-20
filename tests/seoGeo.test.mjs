@@ -236,6 +236,8 @@ test('Open Graph & Twitter Cards: imagem institucional explícita, override segu
   // Root metadata fallback consistente
   assert.equal(DEFAULT_ROOT_METADATA.openGraph?.images?.[0]?.url, DEFAULT_OG_IMAGE_URL);
   assert.equal(DEFAULT_ROOT_METADATA.twitter?.images?.[0]?.url, DEFAULT_OG_IMAGE_URL);
+  assert.equal(m.facebook?.appId, '24795114410148961');
+  assert.equal(DEFAULT_ROOT_METADATA.facebook?.appId, '24795114410148961');
 
   // Override customizado e bloqueio de URLs inseguras / Unsplash
   const customPng = resolveOgImage({ ogImage: '/banners/promo-europa.png', ogImageAlt: 'Promo Europa' });
@@ -259,6 +261,7 @@ test('Open Graph & Twitter Cards: imagem institucional explícita, override segu
   assert.equal(priv.openGraph?.url, `${SITE_CANONICAL_URL}/`);
   assert.equal(priv.openGraph?.images?.[0]?.url, DEFAULT_OG_IMAGE_URL);
   assert.equal(priv.twitter?.images?.[0]?.url, DEFAULT_OG_IMAGE_URL);
+  assert.equal(priv.facebook?.appId, '24795114410148961');
 
   // Valida arquivo físico public/og-europcar-brasil.jpg (JPEG 1200x630)
   const imgBuf = fs.readFileSync(new URL('../public/og-europcar-brasil.jpg', import.meta.url));
