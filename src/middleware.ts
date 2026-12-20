@@ -60,9 +60,12 @@ export async function middleware(request: NextRequest) {
    ) {
       try {
          const canonicalHost = new URL(SITE_CANONICAL_URL).hostname.toLowerCase();
-         const reqHost = (request.headers.get('host') || request.nextUrl.host || '')
-            .split(':')[0]
-            .toLowerCase();
+         const rawReqHost =
+            request.headers.get('x-forwarded-host') ||
+            request.headers.get('host') ||
+            request.nextUrl.host ||
+            '';
+         const reqHost = rawReqHost.split(',')[0].trim().split(':')[0].toLowerCase();
          if (
             reqHost &&
             canonicalHost &&
@@ -72,6 +75,7 @@ export async function middleware(request: NextRequest) {
             const target = new URL(request.nextUrl.toString());
             target.protocol = 'https:';
             target.host = canonicalHost;
+            target.port = '';
             return NextResponse.redirect(target.toString(), 308);
          }
       } catch {
