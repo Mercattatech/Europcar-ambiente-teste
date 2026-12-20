@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
+import { buildPageMetadata } from "@/lib/seo/metadata";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildPageMetadata({
   title: "Termos de Uso do Site | Europcar Brasil",
   description:
     "Regras para o acesso e a navegação no site europcar.com.br.",
-};
+  path: "/termos/uso-site",
+});
 
 export default function TermosUsoPage() {
   return (

@@ -1,10 +1,13 @@
 import type { Metadata } from "next";
 import React from "react";
+import { buildPageMetadata } from "@/lib/seo/metadata";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildPageMetadata({
   title: "Termos e Condições Gerais de Locação | Europcar Brasil",
-  description: "Condições gerais aplicáveis à locação de veículos da Europcar Brasil, complementares ao Contrato de Locação de Veículos.",
-};
+  description:
+    "Condições gerais aplicáveis à locação de veículos da Europcar Brasil, complementares ao Contrato de Locação de Veículos.",
+  path: "/termos/locacao",
+});
 
 /* ── style tokens ── */
 const G = "#009222"; const Y = "#FFDC00"; const T = "#20301F"; const H = "#101F12";

@@ -12,7 +12,20 @@ import {
   getAbsoluteCanonicalUrl,
   SITE_CANONICAL_URL,
 } from '../src/lib/seo/config.ts';
-import { buildPageMetadata } from '../src/lib/seo/metadata.ts';
+import {
+  DEFAULT_OG_DESCRIPTION,
+  DEFAULT_OG_IMAGE_ALT,
+  DEFAULT_OG_IMAGE_HEIGHT,
+  DEFAULT_OG_IMAGE_TYPE,
+  DEFAULT_OG_IMAGE_URL,
+  DEFAULT_OG_IMAGE_WIDTH,
+  DEFAULT_OG_TITLE,
+  DEFAULT_ROOT_METADATA,
+  SITE_NAME,
+  buildPageMetadata,
+  buildPrivatePageMetadata,
+  resolveOgImage,
+} from '../src/lib/seo/metadata.ts';
 import {
   buildArticleSchema,
   buildAutoRentalSchema,
@@ -183,4 +196,91 @@ test('GEO & Audit Engine: 8 clusters presentes, política AI diferenciada e cat�
 
   // Garante ausência de public/robots.txt duplicado
   assert.equal(fs.existsSync(new URL('../public/robots.txt', import.meta.url)), false);
+});
+
+test('Open Graph & Twitter Cards: imagem institucional explícita, override seguro e proteção de rotas privadas', () => {
+  const m = buildPageMetadata({
+    title: DEFAULT_OG_TITLE,
+    description: DEFAULT_OG_DESCRIPTION,
+    path: '/',
+    locale: 'pt-BR',
+  });
+
+  // Open Graph obrigatório
+  assert.equal(m.openGraph?.title, 'Aluguel de Carros no Brasil e Exterior | Europcar');
+  assert.equal(
+    m.openGraph?.description,
+    'Alugue seu carro no Brasil, na Europa e em outros destinos internacionais. Reserve pelo site oficial da Europcar Brasil.'
+  );
+  assert.equal(m.openGraph?.type, 'website');
+  assert.equal(m.openGraph?.url, `${SITE_CANONICAL_URL}/`);
+  assert.equal(m.openGraph?.siteName, SITE_NAME);
+  assert.equal(m.openGraph?.locale, 'pt_BR');
+  assert.ok(Array.isArray(m.openGraph?.images) && m.openGraph.images.length === 1);
+  const ogImg = m.openGraph.images[0];
+  assert.equal(ogImg.url, DEFAULT_OG_IMAGE_URL);
+  assert.equal(ogImg.secureUrl, DEFAULT_OG_IMAGE_URL);
+  assert.equal(ogImg.width, DEFAULT_OG_IMAGE_WIDTH);
+  assert.equal(ogImg.height, DEFAULT_OG_IMAGE_HEIGHT);
+  assert.equal(ogImg.type, DEFAULT_OG_IMAGE_TYPE);
+  assert.equal(ogImg.alt, DEFAULT_OG_IMAGE_ALT);
+
+  // Twitter / X Cards obrigatório
+  assert.equal(m.twitter?.card, 'summary_large_image');
+  assert.equal(m.twitter?.title, m.openGraph?.title);
+  assert.equal(m.twitter?.description, m.openGraph?.description);
+  assert.ok(Array.isArray(m.twitter?.images) && m.twitter.images.length === 1);
+  assert.equal(m.twitter.images[0].url, DEFAULT_OG_IMAGE_URL);
+  assert.equal(m.twitter.images[0].alt, DEFAULT_OG_IMAGE_ALT);
+
+  // Root metadata fallback consistente
+  assert.equal(DEFAULT_ROOT_METADATA.openGraph?.images?.[0]?.url, DEFAULT_OG_IMAGE_URL);
+  assert.equal(DEFAULT_ROOT_METADATA.twitter?.images?.[0]?.url, DEFAULT_OG_IMAGE_URL);
+
+  // Override customizado e bloqueio de URLs inseguras / Unsplash
+  const customPng = resolveOgImage({ ogImage: '/banners/promo-europa.png', ogImageAlt: 'Promo Europa' });
+  assert.equal(customPng.url, `${SITE_CANONICAL_URL}/banners/promo-europa.png`);
+  assert.equal(customPng.secureUrl, `${SITE_CANONICAL_URL}/banners/promo-europa.png`);
+  assert.equal(customPng.type, 'image/png');
+  assert.equal(customPng.alt, 'Promo Europa');
+
+  const unsplashFallback = resolveOgImage({
+    ogImage: 'https://images.unsplash.com/photo-1549317661-bd32c8ce0db2?q=80&w=2070',
+  });
+  assert.equal(unsplashFallback.url, DEFAULT_OG_IMAGE_URL);
+
+  const unsafeFallback = resolveOgImage({ ogImage: 'javascript:alert(1)' });
+  assert.equal(unsafeFallback.url, DEFAULT_OG_IMAGE_URL);
+
+  // Rotas privadas: noindex, nofollow e OG institucional sem dados sensíveis
+  const priv = buildPrivatePageMetadata({ title: 'Checkout de Reserva' });
+  assert.equal(priv.robots?.index, false);
+  assert.equal(priv.robots?.follow, false);
+  assert.equal(priv.openGraph?.url, `${SITE_CANONICAL_URL}/`);
+  assert.equal(priv.openGraph?.images?.[0]?.url, DEFAULT_OG_IMAGE_URL);
+  assert.equal(priv.twitter?.images?.[0]?.url, DEFAULT_OG_IMAGE_URL);
+
+  // Valida arquivo físico public/og-europcar-brasil.jpg (JPEG 1200x630)
+  const imgBuf = fs.readFileSync(new URL('../public/og-europcar-brasil.jpg', import.meta.url));
+  assert.equal(imgBuf[0], 0xff);
+  assert.equal(imgBuf[1], 0xd8);
+  assert.ok(imgBuf.length < 200_000, 'Imagem OG deve ser otimizada (< 200 KB)');
+
+  // Extrai dimensões reais do marcador SOF0/SOF2 JPEG
+  let offset = 2;
+  let width = 0;
+  let height = 0;
+  while (offset < imgBuf.length) {
+    if (imgBuf[offset] !== 0xff) break;
+    const marker = imgBuf[offset + 1];
+    if (marker === 0xc0 || marker === 0xc2) {
+      height = imgBuf.readUInt16BE(offset + 5);
+      width = imgBuf.readUInt16BE(offset + 7);
+      break;
+    }
+    const len = imgBuf.readUInt16BE(offset + 2);
+    offset += 2 + len;
+  }
+  assert.equal(width, 1200);
+  assert.equal(height, 630);
 });

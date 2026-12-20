@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
+import { buildPageMetadata } from "@/lib/seo/metadata";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildPageMetadata({
   title: "Aviso de Privacidade · LGPD | Europcar Brasil",
   description:
     "Como a Europcar Brasil coleta, utiliza, compartilha e protege os dados pessoais dos seus clientes, nos termos da Lei Geral de Proteção de Dados (Lei nº 13.709/2018).",
-};
+  path: "/termos/privacidade",
+});
 
 export default function PrivacidadePage() {
   return (

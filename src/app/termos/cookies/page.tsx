@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
+import { buildPageMetadata } from "@/lib/seo/metadata";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildPageMetadata({
   title: "Política de Cookies | Europcar Brasil",
   description:
     "Como a Europcar Brasil utiliza cookies e tecnologias semelhantes no site europcar.com.br.",
-};
+  path: "/termos/cookies",
+});
 
 export default function CookiesPage() {
   return (

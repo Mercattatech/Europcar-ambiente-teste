@@ -26,6 +26,12 @@ const nextConfig = {
   async headers() {
     return [
       {
+        source: '/og-europcar-brasil.jpg',
+        headers: [
+          { key: 'Cache-Control', value: 'public, max-age=3600, stale-while-revalidate=86400' },
+        ],
+      },
+      {
         source: '/painel/:path*',
         headers: [
           { key: 'X-Robots-Tag', value: 'noindex, nofollow, noarchive' },

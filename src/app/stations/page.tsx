@@ -1,6 +1,15 @@
+import type { Metadata } from 'next';
 import React from 'react';
 import { getStations } from '@/lib/europcar/xrsClient';
+import { buildPageMetadata } from '@/lib/seo/metadata';
 import styles from './stations.module.css';
+
+export const metadata: Metadata = buildPageMetadata({
+  title: 'Estações Europcar no Brasil',
+  description:
+    'Consulte a rede de estações oficiais da Europcar no Brasil para retirada e devolução de veículos.',
+  path: '/stations',
+});
 
 // Server component (Next.js 13+)
 // force-dynamic (não static): evita chamar a API real da Europcar durante o

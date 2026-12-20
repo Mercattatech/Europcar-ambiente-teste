@@ -2,9 +2,9 @@ import type { Metadata } from 'next';
 import { buildPageMetadata } from '@/lib/seo/metadata';
 
 export const metadata: Metadata = buildPageMetadata({
-  title: 'Seja um Franqueado Europcar Brasil — Oportunidade de Mobilidade',
+  title: 'Seja um franqueado Europcar | Expansão 2030 — Europcar Brasil',
   description:
-    'Leve a bandeira global Europcar para a sua região no Brasil. Conheça o modelo operacional de franquia e cadastre sua proposta.',
+    'Abra uma franquia Europcar e entre em uma rede global de mobilidade presente em mais de 140 países. Simule a rentabilidade e fale com a expansão.',
   path: '/seja-um-franqueado',
 });
 
