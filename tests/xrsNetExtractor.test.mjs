@@ -7,6 +7,7 @@ import {
   toPrismaXrsNetData,
   computeRealMarkupAudit,
   computeBasicRentalMarkupAndCommission,
+  computeClientDiffMarkupAndCommission,
   computeNoMarkupItemsBrlFromChargeLines,
   convertLocalOrBrl,
   resolveRowPayerSplit,
@@ -807,4 +808,69 @@ test('reconstructBreakdownFromPaymentSplit recupera Basic Rental NET, extras 0%,
   assert.ok(counterLine);
   assert.equal(counterLine.payerSide, 'counter');
   assert.equal(counterLine.price, 950.0);
+});
+
+test('computeClientDiffMarkupAndCommission usa Markup Real = Valor Cliente - Valor Original NET no câmbio XML (caso 1210218466)', () => {
+  // Reserva real 1210218466 (Luiz Puppin, ETO, Cartão, câmbio XML 6.311222)
+  const audit = computeRealMarkupAudit({
+    isPoa: false,
+    tipoPagamento: 'CREDIT_CARD',
+    status: 'CONFIRMED_PREPAID',
+    commissionRate: 7.5,
+    totalXrsBrl: 451.5,
+    onlineDueBrl: 381.64,
+    counterDueBrl: 69.87, // 11.07 * 6.311222 (TOL + VAT no câmbio do XML)
+    cieloPaidBrl: 477.04,
+    adminMarkupPercent: 25,
+  });
+
+  assert.equal(audit.originalXrsBrl, 451.5);
+  assert.equal(audit.clientTotalBrl, 546.91);
+
+  const eto = computeClientDiffMarkupAndCommission({
+    isPoa: false,
+    tipoPagamento: 'CREDIT_CARD',
+    status: 'CONFIRMED_PREPAID',
+    originalXrsBrl: audit.originalXrsBrl,
+    clientTotalBrl: audit.clientTotalBrl,
+    basicRentalBrl: 269.8,
+    adminMarkupPercent: 25,
+    commissionRate: 7.5,
+  });
+
+  assert.equal(eto.markupRealBrl, 95.41); // 546.91 - 451.50
+  assert.equal(eto.geraComissao, true);
+  assert.equal(eto.baseComissaoBrl, 95.41);
+  assert.equal(eto.comissaoBrl, 7.16); // 95.41 * 7.5%
+
+  // POA sempre markup R$ 0,00 e comissão R$ 0,00
+  const poa = computeClientDiffMarkupAndCommission({
+    isPoa: true,
+    tipoPagamento: 'BALCAO',
+    status: 'CONFIRMED_NON_PREPAID',
+    originalXrsBrl: 2230.21,
+    clientTotalBrl: 2230.21,
+    basicRentalBrl: 1442.08,
+    adminMarkupPercent: 0,
+    commissionRate: 7.5,
+  });
+  assert.equal(poa.markupRealBrl, 0);
+  assert.equal(poa.geraComissao, false);
+  assert.equal(poa.baseComissaoBrl, 0);
+  assert.equal(poa.comissaoBrl, 0);
+
+  // Diferença negativa preserva Markup Real negativo, mas comissão tem piso zero
+  const neg = computeClientDiffMarkupAndCommission({
+    isPoa: false,
+    tipoPagamento: 'CREDIT_CARD',
+    status: 'CONFIRMED_PREPAID',
+    originalXrsBrl: 500.0,
+    clientTotalBrl: 480.0,
+    basicRentalBrl: 300.0,
+    adminMarkupPercent: 25,
+    commissionRate: 7.5,
+  });
+  assert.equal(neg.markupRealBrl, -20.0);
+  assert.equal(neg.baseComissaoBrl, 0);
+  assert.equal(neg.comissaoBrl, 0);
 });
