@@ -17,6 +17,7 @@
 import { useEffect, useRef, useState } from "react";
 import { computePaymentSplit, type PaymentSplit } from "@/lib/europcar/paymentSplit";
 import { isZeroExcessBooking } from "@/lib/europcar/protectionSummary";
+import { buildCheckoutTariffSwitch } from "@/lib/europcar/tariffComparison";
 
 // Mesma lista de códigos de proteção usada em api/reservas e bookXRS
 const INSURANCE_CODES = ['TPL', 'LDW', 'CDW', 'THW', 'SCDW', 'SPCDW', 'STHW', 'SPTHW', 'MEDIUM', 'PREMIUM', 'PREMPRE', 'PREMUP', 'RSA', 'APP', 'PAI', 'PEP', 'SLDW', 'WWI', 'SPAI', 'INTERIOR', 'PREMPLUS'];
@@ -91,7 +92,9 @@ export function useEtoPaymentSplit(booking: any, setBooking: (updater: (prev: an
 
   useEffect(() => {
     if (!booking || requested.current) return;
-    if (booking.tariffType !== "ETO") return;
+    const etoSwitch = buildCheckoutTariffSwitch(booking, "CREDIT");
+    if (!etoSwitch.hasOnlineOption) return;
+    const etoBooking = etoSwitch.effectiveBooking;
     requested.current = true;
     setStatus("loading");
 
@@ -112,29 +115,29 @@ export function useEtoPaymentSplit(booking: any, setBooking: (updater: (prev: an
 
     (async () => {
       try {
-        const car = booking.car || {};
-        const markup = await readMarkupPercent(booking);
-        const { insuranceList, equipmentList } = buildOptionalLists(booking);
+        const car = etoBooking.car || {};
+        const markup = await readMarkupPercent(etoBooking);
+        const { insuranceList, equipmentList } = buildOptionalLists(etoBooking);
         const res = await fetch("/api/europcar/getQuote", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             carCategory: car.carCategoryCode,
-            pickupStation: booking.pickupStation,
-            returnStation: booking.returnStation || booking.pickupStation,
-            pickupDate: booking.pickupDate,
-            returnDate: booking.returnDate,
-            pickupTime: booking.pickupTime,
-            returnTime: booking.returnTime,
-            contractID: booking.contractID,
+            pickupStation: etoBooking.pickupStation,
+            returnStation: etoBooking.returnStation || etoBooking.pickupStation,
+            pickupDate: etoBooking.pickupDate,
+            returnDate: etoBooking.returnDate,
+            pickupTime: etoBooking.pickupTime,
+            returnTime: etoBooking.returnTime,
+            contractID: etoBooking.contractID,
             rateId: car.rateId || car.$?.rateId || "",
             prepaidMode: "PP",
-            driverAge: booking.driverAge,
-            xrsLanguage: booking.xrsLanguage,
+            driverAge: etoBooking.driverAge,
+            xrsLanguage: etoBooking.xrsLanguage,
             equipmentList,
             insuranceList,
             mirrorEtoPayment: true,
-            stationCountry: booking.stationCountry,
+            stationCountry: etoBooking.stationCountry,
           }),
         });
         const data = await res.json();
@@ -146,21 +149,21 @@ export function useEtoPaymentSplit(booking: any, setBooking: (updater: (prev: an
         const extraCodes = new Set<string>();
         for (const ins of insuranceList) if (ins?.code) extraCodes.add(String(ins.code).toUpperCase());
         for (const eq of equipmentList) if (eq?.code) extraCodes.add(String(eq.code).toUpperCase());
-        for (const [code, qty] of Object.entries(booking?.extras || {})) {
+        for (const [code, qty] of Object.entries(etoBooking?.extras || {})) {
           if (Number(qty) > 0) extraCodes.add(String(code).toUpperCase());
         }
 
-        const days = booking.duration || 1;
+        const days = etoBooking.duration || 1;
         const knownExtrasBRL = Math.round((
-          (booking?.xrsInsurances || []).reduce((s: number, i: any) => s + (parseFloat(i.priceBRL) || 0), 0) +
-          (booking?.xrsEquipment || []).reduce((s: number, e: any) => s + (parseFloat(e.totalBRL) || (parseFloat(e.priceBRL || 0) * days * (e.qty || 1))), 0)
+          (etoBooking?.xrsInsurances || []).reduce((s: number, i: any) => s + (parseFloat(i.priceBRL) || 0), 0) +
+          (etoBooking?.xrsEquipment || []).reduce((s: number, e: any) => s + (parseFloat(e.totalBRL) || (parseFloat(e.priceBRL || 0) * days * (e.qty || 1))), 0)
         ) * 100) / 100;
         const knownExtrasLocal = Math.round((
-          (booking?.xrsInsurances || []).reduce((s: number, i: any) => s + (parseFloat(i.price) || 0), 0) +
-          (booking?.xrsEquipment || []).reduce((s: number, e: any) => s + ((parseFloat(e.price) || 0) * days * (e.qty || 1)), 0)
+          (etoBooking?.xrsInsurances || []).reduce((s: number, i: any) => s + (parseFloat(i.price) || 0), 0) +
+          (etoBooking?.xrsEquipment || []).reduce((s: number, e: any) => s + ((parseFloat(e.price) || 0) * days * (e.qty || 1)), 0)
         ) * 100) / 100;
 
-        const isZeroExcess = isZeroExcessBooking(booking);
+        const isZeroExcess = isZeroExcessBooking(etoBooking);
         rawQuoteRef.current = {
           reservation,
           markup,
@@ -176,7 +179,7 @@ export function useEtoPaymentSplit(booking: any, setBooking: (updater: (prev: an
           extraCodes,
           knownExtrasBRL,
           knownExtrasLocal,
-          coupon: buildCouponArg(booking?.coupon, isZeroExcess),
+          coupon: buildCouponArg(etoBooking?.coupon, isZeroExcess),
         });
         if (!computed) {
           fallback("cotação sem chargeList");
