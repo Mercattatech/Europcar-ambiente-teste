@@ -3521,20 +3521,65 @@ function VehiclesContent() {
                             if (hasETO && !hidePoaForCoupon && tariffCmp) {
                               const useBRL = cardPoaFinalBRL > 0 && cardEtoFinalBRL > 0;
                               const isPoaCheapest = tariffCmp.cheapestTariff === 'POA';
+                              const currentTotalBRL = tariffCmp.cheapestTotalBRL;
+                              const currentTotalLocal = tariffCmp.cheapestTotalLocal;
+                              const refTotalBRL =
+                                poaPromoForCard?.hasDiscount && poaPromoForCard.regularBRL > 0
+                                  ? Math.max(poaPromoForCard.regularBRL, cardPoaFinalBRL)
+                                  : (tariffCmp.isPromo ? cardPoaFinalBRL : 0);
+                              const refTotalLocal =
+                                poaPromoForCard?.hasDiscount && poaPromoForCard.regularLocal > 0
+                                  ? Math.max(poaPromoForCard.regularLocal, cardPoaFinalLocal)
+                                  : (tariffCmp.isPromo ? cardPoaFinalLocal : 0);
+                              const hasRealStrike = useBRL
+                                ? (refTotalBRL - currentTotalBRL > 0.01)
+                                : (refTotalLocal - currentTotalLocal > 0.01);
+                              const refDailyBRL = round2(refTotalBRL / Math.max(1, bookingDurationDays));
+                              const refDailyLocal = round2(refTotalLocal / Math.max(1, bookingDurationDays));
                               return (
                                 <div className="shrink-0 flex items-center justify-end">
                                   <div
                                     data-testid={`unified-price-card-${code}`}
                                     className="w-full sm:w-[205px] flex flex-col items-end justify-center text-right"
                                   >
-                                    <span className="text-[11px] text-gray-500 font-medium mb-1">A partir de</span>
-                                    <div className="text-xl md:text-2xl font-extrabold text-gray-900 leading-tight whitespace-nowrap tabular-nums">
-                                      {useBRL ? `R$ ${fmtPrice(tariffCmp.cheapestDailyBRL)}` : `${currency} ${fmtPrice(tariffCmp.cheapestDailyLocal)}`}{' '}
-                                      <span className="text-sm font-normal text-gray-500">/ dia</span>
-                                    </div>
-                                    <div className="text-xs text-gray-500 font-medium mt-0.5 whitespace-nowrap tabular-nums">
-                                      Total {useBRL ? `R$ ${fmtPrice(tariffCmp.cheapestTotalBRL)}` : `${currency} ${fmtPrice(tariffCmp.cheapestTotalLocal)}`}
-                                    </div>
+                                    {hasRealStrike ? (
+                                      <>
+                                        <span
+                                          data-testid={`unified-price-from-${code}`}
+                                          className="text-[11px] text-gray-400 font-medium mb-0.5 whitespace-nowrap tabular-nums"
+                                        >
+                                          {t('vehicles.fromPrice')}{' '}
+                                          <span className="line-through">
+                                            {useBRL ? `R$ ${fmtPrice(refDailyBRL)}` : `${currency} ${fmtPrice(refDailyLocal)}`}
+                                          </span>{' '}
+                                          / dia
+                                        </span>
+                                        <div className="text-xl md:text-2xl font-extrabold text-gray-900 leading-tight whitespace-nowrap tabular-nums">
+                                          <span className="text-xs font-medium text-gray-500 mr-1">{t('vehicles.forPrice')}</span>
+                                          {useBRL ? `R$ ${fmtPrice(tariffCmp.cheapestDailyBRL)}` : `${currency} ${fmtPrice(tariffCmp.cheapestDailyLocal)}`}{' '}
+                                          <span className="text-sm font-normal text-gray-500">/ dia</span>
+                                        </div>
+                                        <div className="text-xs text-gray-500 font-medium mt-0.5 whitespace-nowrap tabular-nums flex items-center justify-end gap-1.5">
+                                          <span className="text-[11px] text-gray-400 line-through">
+                                            {useBRL ? `R$ ${fmtPrice(refTotalBRL)}` : `${currency} ${fmtPrice(refTotalLocal)}`}
+                                          </span>
+                                          <span>
+                                            Total {useBRL ? `R$ ${fmtPrice(currentTotalBRL)}` : `${currency} ${fmtPrice(currentTotalLocal)}`}
+                                          </span>
+                                        </div>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <span className="text-[11px] text-gray-500 font-medium mb-1">A partir de</span>
+                                        <div className="text-xl md:text-2xl font-extrabold text-gray-900 leading-tight whitespace-nowrap tabular-nums">
+                                          {useBRL ? `R$ ${fmtPrice(tariffCmp.cheapestDailyBRL)}` : `${currency} ${fmtPrice(tariffCmp.cheapestDailyLocal)}`}{' '}
+                                          <span className="text-sm font-normal text-gray-500">/ dia</span>
+                                        </div>
+                                        <div className="text-xs text-gray-500 font-medium mt-0.5 whitespace-nowrap tabular-nums">
+                                          Total {useBRL ? `R$ ${fmtPrice(currentTotalBRL)}` : `${currency} ${fmtPrice(currentTotalLocal)}`}
+                                        </div>
+                                      </>
+                                    )}
                                     {isBlocked ? (
                                       <div className="w-full mt-3">
                                         <div className="bg-red-50 border border-red-200 rounded px-3 py-1.5 text-xs text-red-700 font-medium mb-2 flex items-center gap-1.5">
