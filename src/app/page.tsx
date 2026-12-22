@@ -1,11 +1,16 @@
 import type { Metadata } from 'next';
 import HomeClient from '@/components/home/HomeClient';
-import { buildPageMetadata } from '@/lib/seo/metadata';
+import {
+  DEFAULT_OG_DESCRIPTION,
+  DEFAULT_OG_TITLE,
+  buildPageMetadata,
+} from '@/lib/seo/metadata';
 
 export const metadata: Metadata = buildPageMetadata({
-  title: 'Aluguel de Carros no Brasil e Exterior | Europcar',
-  description:
-    'Alugue seu carro no Brasil, Europa e outros destinos internacionais. Reserve pelo site oficial da Europcar Brasil e conheça as condições de pagamento.',
+  title: DEFAULT_OG_TITLE,
+  description: DEFAULT_OG_DESCRIPTION,
+  ogTitle: DEFAULT_OG_TITLE,
+  ogDescription: DEFAULT_OG_DESCRIPTION,
   path: '/',
   locale: 'pt-BR',
   alternatesLanguages: {

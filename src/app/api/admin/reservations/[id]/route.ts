@@ -19,6 +19,13 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
 
       const current = await prisma.localReservation.findUnique({ where: { id: params.id } });
 
+      if (body.status === 'CANCELLED' && body.operationalStatus === undefined) {
+         const currentOp = String(current?.operationalStatus || '').trim().toUpperCase();
+         if (!['CC', 'CP', 'TD', 'NS'].includes(currentOp)) {
+            updateData.operationalStatus = 'CC';
+         }
+      }
+
       // Selecionar "Cancelada" no dropdown de status também precisa avisar o GreenWay
       // (XRS cancelReservation) — não só marcar localmente, senão a reserva continua
       // ativa/cobrando no sistema da Europcar.
@@ -96,9 +103,11 @@ export async function DELETE(req: Request, { params }: { params: { id: string } 
       }
 
       // 3. Marcar como CANCELLED localmente (nunca deletar — preservar histórico)
+      const currentOp = String(reservation.operationalStatus || '').trim().toUpperCase();
+      const nextOp = ['CC', 'CP', 'TD', 'NS'].includes(currentOp) ? currentOp : 'CC';
       const updated = await prisma.localReservation.update({
          where: { id: params.id },
-         data: { status: 'CANCELLED' }
+         data: { status: 'CANCELLED', operationalStatus: nextOp }
       });
       voidCieloPaymentForLocalReservation(params.id).catch(() => {});
 

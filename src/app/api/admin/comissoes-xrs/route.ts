@@ -10,10 +10,9 @@ import {
   setCachedMarginConfig,
   setCachedXrsRows,
 } from '@/lib/commissions/commissionsCache';
-import { getLiveExchangeRates, resolveLiveRateToBrl } from '@/lib/commissions/liveExchangeRates';
 import {
   aggregatePayerListTotals,
-  computeBasicRentalMarkupAndCommission,
+  computeClientDiffMarkupAndCommission,
   computeDisplayMetricsFromDb,
   computeEuropcarPoaCommissionFromChargeLines,
   computeNoMarkupItemsBrlFromChargeLines,
@@ -730,7 +729,6 @@ export async function GET(request: Request) {
     const exportMode = (searchParams.get('export') || '').trim().toLowerCase();
     const isCsvExport = exportMode === 'csv';
     const isPoaCsvExport = exportMode === 'csv_poa';
-    const refreshRates = searchParams.get('refreshRates') === '1';
     const page = Math.max(1, Number(searchParams.get('page')) || 1);
     const pageSize = Math.min(100, Math.max(10, Number(searchParams.get('pageSize')) || 25));
 
@@ -747,7 +745,7 @@ export async function GET(request: Request) {
     const cachedCouponMap = getCachedCouponMap();
     const cachedMarginMap = getCachedMarginConfig();
 
-    const [configRows, preparedResult, couponUsages, liveRatesRaw] = await Promise.all([
+    const [configRows, preparedResult, couponUsages] = await Promise.all([
       cachedMarginMap
         ? Promise.resolve(null)
         : prisma.contentBlock.findMany({ where: { key: { in: MARGIN_CONFIG_KEYS } } }).catch(() => []),
@@ -758,37 +756,10 @@ export async function GET(request: Request) {
             where: { resNumber: { not: null }, status: { notIn: ['CANCELLED', 'REFUNDED'] } },
             select: { resNumber: true, discountAmount: true },
           }).catch(() => []),
-      getLiveExchangeRates({ forceRefresh: refreshRates }),
     ]);
 
     const preparedRows = preparedResult.rows;
     const totalInDbAll = preparedResult.totalInDb;
-
-    let liveRates = liveRatesRaw;
-    if (isCsvExport || isPoaCsvExport) {
-      const fxParam = (searchParams.get('fxRates') || '').trim();
-      if (fxParam) {
-        const fxOverrides: Record<string, number> = {};
-        for (const pair of fxParam.split(',')) {
-          const [rawCode, rawVal] = pair.split(':');
-          const code = String(rawCode || '').trim().toUpperCase();
-          const val = parseFloat(String(rawVal || '').trim());
-          if (code && code !== 'BRL' && Number.isFinite(val) && val > 0) {
-            fxOverrides[code] = val;
-          }
-        }
-        if (Object.keys(fxOverrides).length > 0) {
-          liveRates = {
-            ...liveRatesRaw,
-            ratesToBrl: {
-              ...liveRatesRaw.ratesToBrl,
-              ...fxOverrides,
-              BRL: 1,
-            },
-          };
-        }
-      }
-    }
 
     let cfgMap = cachedMarginMap;
     if (!cfgMap) {
@@ -832,9 +803,8 @@ export async function GET(request: Request) {
     const mappedRows = preparedRows.map((p) => {
       if (p.pickupStation) stationsSet.add(p.pickupStation);
 
-      const liveRateInfo = resolveLiveRateToBrl(p.rawCurrency, liveRates, p.xmlExchangeRate);
-      const exchangeRate = liveRateInfo.rate;
-      const useLiveFx = Boolean(liveRateInfo.isLive && exchangeRate && exchangeRate > 0);
+      // Sempre usar o câmbio original do XML XRS (nunca câmbio atual ao vivo)
+      const exchangeRate = p.xmlExchangeRate ?? (p.rawCurrency === 'BRL' ? 1 : null);
 
       const lightBreakdown: Partial<XrsQuoteBreakdown> | null =
         p.qrXrsBasePrice !== null ||
@@ -870,29 +840,30 @@ export async function GET(request: Request) {
           totalAmountBrl: p.totalAmountBrl,
           xrsQuoteBreakdown: lightBreakdown,
         },
-        { liveExchangeRate: useLiveFx ? exchangeRate : null }
+        { liveExchangeRate: null }
       );
 
       const netCurrency = metrics.netCurrency ?? p.rawCurrency;
-      const fxForConvert = useLiveFx ? exchangeRate : null;
+
+      const resolveXmlBrl = (localVal: number | null, savedBrl: number | null): number | null => {
+        if (netCurrency === 'BRL') {
+          return convertLocalOrBrl(localVal, savedBrl, 'BRL', null);
+        }
+        if (savedBrl !== null && (savedBrl > 0 || !localVal)) {
+          return round2(savedBrl);
+        }
+        return convertLocalOrBrl(localVal, savedBrl, netCurrency, exchangeRate);
+      };
 
       const originalXrsLocal = metrics.totalLocal ?? p.carTotalRateLocal;
       const totalXrsBrl =
         metrics.totalBrl ??
-        convertLocalOrBrl(
-          originalXrsLocal,
-          p.splitNetTotalBrl ?? p.carTotalRateBrl,
-          netCurrency,
-          fxForConvert
-        );
+        resolveXmlBrl(originalXrsLocal, p.splitNetTotalBrl ?? p.carTotalRateBrl);
 
-      const onlineDueBrl = convertLocalOrBrl(p.onlineDueLocal, p.onlineDueBrlSaved, netCurrency, fxForConvert);
-      const counterDueBrl = convertLocalOrBrl(p.counterDueLocal, p.counterDueBrlSaved, netCurrency, fxForConvert);
+      const onlineDueBrl = resolveXmlBrl(p.onlineDueLocal, p.onlineDueBrlSaved);
+      const counterDueBrl = resolveXmlBrl(p.counterDueLocal, p.counterDueBrlSaved);
 
-      const noMarkupItemsBrl =
-        useLiveFx && netCurrency && netCurrency !== 'BRL'
-          ? round2(p.noMarkupItemsLocal * exchangeRate!)
-          : p.noMarkupItemsBrlSaved;
+      const noMarkupItemsBrl = p.noMarkupItemsBrlSaved;
 
       const adminMarkupPercent = p.isPoa
         ? 0
@@ -916,6 +887,8 @@ export async function GET(request: Request) {
 
       const isCancelledOrNoShow =
         p.status === 'CANCELLED' ||
+        p.status === 'CANCELLED_GREENWAY' ||
+        p.status === 'ON_REQUEST_REJECTED' ||
         p.operationalStatus === 'CC' ||
         p.operationalStatus === 'CP' ||
         p.operationalStatus === 'TD' ||
@@ -930,13 +903,13 @@ export async function GET(request: Request) {
         const localVal = p.basicRentalLocal ?? 0;
         const savedBrlVal = p.basicRentalBrlSaved ?? 0;
         const rawBrl =
-          localVal > 0 && ((useLiveFx && netCurrency !== 'BRL') || savedBrlVal <= 0)
-            ? netCurrency === 'BRL'
+          savedBrlVal > 0
+            ? savedBrlVal
+            : netCurrency === 'BRL'
               ? localVal
               : exchangeRate && exchangeRate > 0
                 ? localVal * exchangeRate
-                : savedBrlVal
-            : savedBrlVal;
+                : savedBrlVal;
         basicRentalBrl = round2(rawBrl);
         europcarPoaComissaoLocal = europcarPoaEligible ? round2(localVal * (EUROPCAR_POA_COMMISSION_RATE / 100)) : 0;
         europcarPoaComissaoBrl = europcarPoaEligible ? round2(rawBrl * (EUROPCAR_POA_COMMISSION_RATE / 100)) : 0;
@@ -944,13 +917,15 @@ export async function GET(request: Request) {
 
       const basicRentalDiscountBrl =
         p.basicRentalDiscountLocal !== 0 || p.basicRentalDiscountBrlSaved !== 0
-          ? (convertLocalOrBrl(p.basicRentalDiscountLocal, p.basicRentalDiscountBrlSaved, netCurrency, fxForConvert) ?? 0)
+          ? (resolveXmlBrl(p.basicRentalDiscountLocal, p.basicRentalDiscountBrlSaved) ?? 0)
           : 0;
 
-      const brCalc = computeBasicRentalMarkupAndCommission({
+      const diffCalc = computeClientDiffMarkupAndCommission({
         isPoa: p.isPoa,
         tipoPagamento: p.tipoPagamento,
         status: p.status,
+        originalXrsBrl: audit.originalXrsBrl,
+        clientTotalBrl: audit.clientTotalBrl,
         basicRentalBrl,
         adminMarkupPercent,
         commissionRate: rate,
@@ -958,7 +933,7 @@ export async function GET(request: Request) {
 
       const optionalTotalBrl =
         p.optionalTotalLocal > 0 || p.optionalTotalBrlSaved > 0
-          ? (convertLocalOrBrl(p.optionalTotalLocal, p.optionalTotalBrlSaved, netCurrency, fxForConvert) ?? 0)
+          ? (resolveXmlBrl(p.optionalTotalLocal, p.optionalTotalBrlSaved) ?? 0)
           : 0;
 
       return {
@@ -983,8 +958,8 @@ export async function GET(request: Request) {
         customerName: p.customerName,
         customerEmail: p.customerEmail,
         tipoPagamento: p.tipoPagamento,
-        geraComissao: brCalc.geraComissao,
-        cieloPaidBrl: p.cieloPaidBrl,
+        geraComissao: diffCalc.geraComissao,
+        cieloPaidBrl: p.isPoa ? 0 : p.cieloPaidBrl,
         searchHaystack: p.searchHaystack,
         // Valores originais XRS e auditoria do Markup Real
         hasNet: audit.hasNet,
@@ -992,24 +967,24 @@ export async function GET(request: Request) {
         originalXrsLocal: originalXrsLocal !== null ? round2(originalXrsLocal) : null,
         netCurrency,
         exchangeRate,
-        exchangeRateIsLive: liveRateInfo.isLive,
+        exchangeRateIsLive: false,
         xmlExchangeRate: p.xmlExchangeRate,
-        markupBaseBrl: brCalc.baseMarkupBrl,
+        markupBaseBrl: diffCalc.baseMarkupBrl,
         noMarkupItemsBrl: audit.noMarkupItemsBrl,
         clientTotalBrl: audit.clientTotalBrl,
-        markupRealBrl: brCalc.markupRealBrl,
-        markupBeforeCouponBrl: brCalc.markupRealBrl,
-        markupRealPercent: brCalc.markupSetadoPercent,
-        markupBeforeCouponPercent: brCalc.markupSetadoPercent,
-        adminMarkupPercent: brCalc.markupSetadoPercent,
-        expectedMarkupBrl: brCalc.markupRealBrl,
-        diffPercentPoints: brCalc.markupSetadoPercent !== null ? 0 : null,
-        auditStatus: p.isPoa ? 'POA_NO_MARKUP' : brCalc.markupSetadoPercent !== null ? 'MATCH' : 'NO_ADMIN_RECORD',
+        markupRealBrl: diffCalc.markupRealBrl,
+        markupBeforeCouponBrl: diffCalc.markupRealBrl,
+        markupRealPercent: diffCalc.markupSetadoPercent,
+        markupBeforeCouponPercent: diffCalc.markupSetadoPercent,
+        adminMarkupPercent: diffCalc.markupSetadoPercent,
+        expectedMarkupBrl: diffCalc.markupRealBrl,
+        diffPercentPoints: diffCalc.markupSetadoPercent !== null ? 0 : null,
+        auditStatus: p.isPoa ? 'POA_NO_MARKUP' : diffCalc.markupSetadoPercent !== null ? 'MATCH' : 'NO_ADMIN_RECORD',
         divergenceReasonCode: 'NONE',
         divergenceShortLabel: null,
         divergenceExplanation: null,
-        baseComissaoBrl: brCalc.baseComissaoBrl,
-        comissaoBrl: brCalc.comissaoBrl,
+        baseComissaoBrl: diffCalc.baseComissaoBrl,
+        comissaoBrl: diffCalc.comissaoBrl,
         hasBasicRental: p.hasBasicRental,
         basicRentalLocal: p.basicRentalLocal,
         basicRentalBrl,
@@ -1046,14 +1021,23 @@ export async function GET(request: Request) {
       if (checkoutFilter === 'CHECKED_OUT' && !r.checkedOut) return false;
       if (checkoutFilter === 'NOT_CHECKED_OUT' && r.checkedOut) return false;
 
+      const isRowCancelled =
+        r.status === 'CANCELLED' ||
+        r.status === 'CANCELLED_GREENWAY' ||
+        r.status === 'ON_REQUEST_REJECTED' ||
+        r.operationalStatus === 'CC' ||
+        r.operationalStatus === 'CP' ||
+        r.operationalStatus === 'TD';
+
       if (statusFilter === 'NOT_CANCELLED') {
-        if (r.status === 'CANCELLED' || r.operationalStatus === 'CC' || r.operationalStatus === 'CP') return false;
+        if (isRowCancelled) return false;
+        if (r.status === 'PENDING_PIX' && paymentFilter !== 'PIX_PENDING') return false;
       } else if (statusFilter === 'CONFIRMED') {
         if (!['CONFIRMED', 'CONFIRMED_PREPAID', 'CONFIRMED_NON_PREPAID'].includes(r.status)) return false;
       } else if (statusFilter === 'ON_REQUEST') {
         if (r.status !== 'ON_REQUEST' && r.operationalStatus !== 'R') return false;
       } else if (statusFilter === 'CANCELLED') {
-        if (r.status !== 'CANCELLED' && r.operationalStatus !== 'CC' && r.operationalStatus !== 'CP') return false;
+        if (!isRowCancelled) return false;
       } else if (statusFilter === 'PENDING_PIX') {
         if (r.status !== 'PENDING_PIX') return false;
       } else if (OP_CODES.has(statusFilter)) {
@@ -1077,6 +1061,7 @@ export async function GET(request: Request) {
 
     // Totalizadores em BRL sobre TODAS as reservas filtradas
     let totalOriginalXrsBrl = 0;
+    let totalEtoOriginalXrsBrl = 0;
     let totalMarkupBaseBrl = 0;
     let totalClientBrl = 0;
     let totalMarkupRealBrl = 0;
@@ -1103,6 +1088,9 @@ export async function GET(request: Request) {
       if (r.hasNet) {
         withNetCount += 1;
         totalOriginalXrsBrl += r.originalXrsBrl || 0;
+        if (!r.isPoa) {
+          totalEtoOriginalXrsBrl += r.originalXrsBrl || 0;
+        }
       } else {
         unavailableNetCount += 1;
       }
@@ -1130,10 +1118,11 @@ export async function GET(request: Request) {
 
       if (r.clientTotalBrl !== null) totalClientBrl += r.clientTotalBrl;
       totalComissaoBrl += r.comissaoBrl || 0;
-      totalCieloPaidBrl += r.cieloPaidBrl || 0;
+      if (!r.isPoa) totalCieloPaidBrl += r.cieloPaidBrl || 0;
       totalCouponDiscountBrl += r.couponDiscountBrl || 0;
       if (r.onlineDueBrl != null) totalOnlineXrsBrl += r.onlineDueBrl;
-      if (r.counterDueBrl != null) totalCounterXrsBrl += r.counterDueBrl;
+      const rowCounterBrl = r.isPoa ? (r.clientTotalBrl ?? r.counterDueBrl ?? 0) : (r.counterDueBrl ?? 0);
+      totalCounterXrsBrl += rowCounterBrl;
       if (r.checkedOut) checkedOutCount += 1;
     }
 
@@ -1156,7 +1145,7 @@ export async function GET(request: Request) {
       totalMarkupBaseBrl: round2(totalMarkupBaseBrl),
       totalClientBrl: round2(totalClientBrl),
       totalMarkupRealBrl: round2(totalMarkupRealBrl),
-      weightedMarkupPercent: totalMarkupBaseBrl > 0 ? round2((totalMarkupRealBrl / totalMarkupBaseBrl) * 100) : null,
+      weightedMarkupPercent: totalEtoOriginalXrsBrl > 0 ? round2((totalMarkupRealBrl / totalEtoOriginalXrsBrl) * 100) : null,
       totalBaseComissaoBrl: round2(totalBaseComissaoBrl),
       totalComissaoBrl: round2(totalComissaoBrl),
       totalPoaBasicRentalBrl: round2(totalPoaBasicRentalBrl),
@@ -1295,7 +1284,7 @@ export async function GET(request: Request) {
         'Status Operacional XRS',
         'Check-out Realizado (CO)',
         'Moeda Origem',
-        'Cambio XRS',
+        'Cambio XML XRS',
         'Valor Original XRS (Moeda Origem)',
         'Valor Original XRS (BRL)',
         'Itens 0% Margem (BRL)',
@@ -1308,7 +1297,7 @@ export async function GET(request: Request) {
         'Balcao Condutor (Moeda Origem)',
         'Balcao Condutor (BRL)',
         'Desconto Cupom (BRL)',
-        'Markup Real - Basic Rental x % Setado (BRL)',
+        'Markup Real - Valor Cliente menos Valor Original NET (BRL)',
         '% Markup Setado',
         'Base Comissao (BRL)',
         `Comissao (${rate}%) BRL`,
@@ -1506,16 +1495,9 @@ export async function GET(request: Request) {
       europcarPoaRate: EUROPCAR_POA_COMMISSION_RATE,
       stations: Array.from(stationsSet).sort(),
       exchangeRates: {
-        source: liveRates.source,
-        updatedAt: liveRates.updatedAt,
-        ratesToBrl: {
-          EUR: liveRates.ratesToBrl.EUR ?? null,
-          USD: liveRates.ratesToBrl.USD ?? null,
-          GBP: liveRates.ratesToBrl.GBP ?? null,
-          CHF: liveRates.ratesToBrl.CHF ?? null,
-          ZAR: liveRates.ratesToBrl.ZAR ?? null,
-          BRL: 1,
-        },
+        source: 'XML_XRS',
+        updatedAt: null,
+        ratesToBrl: null,
       },
       totals,
       pagination: {

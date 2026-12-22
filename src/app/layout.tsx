@@ -2,7 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import { headers } from "next/headers";
 import "./globals.css";
-import { SITE_CANONICAL_URL } from "@/lib/seo/config";
+import { DEFAULT_ROOT_METADATA } from "@/lib/seo/metadata";
 import { buildOrganizationSchema, buildWebSiteSchema, serializeJsonLd } from "@/lib/seo/schema";
 
 const inter = Inter({ subsets: ["latin"] });
@@ -16,27 +16,7 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  metadataBase: new URL(SITE_CANONICAL_URL),
-  title: {
-    default: "Aluguel de Carros no Brasil e Exterior | Europcar",
-    template: "%s | Europcar Brasil",
-  },
-  description:
-    "Alugue seu carro no Brasil, Europa e outros destinos internacionais. Reserve pelo site oficial da Europcar Brasil e conheça as condições de pagamento.",
-  openGraph: {
-    type: "website",
-    siteName: "Europcar Brasil",
-    locale: "pt_BR",
-    title: "Aluguel de Carros no Brasil e Exterior | Europcar",
-    description:
-      "Alugue seu carro no Brasil, Europa e outros destinos internacionais. Reserve pelo site oficial da Europcar Brasil.",
-  },
-  twitter: {
-    card: "summary_large_image",
-    title: "Aluguel de Carros no Brasil e Exterior | Europcar",
-    description:
-      "Alugue seu carro no Brasil, Europa e outros destinos internacionais pelo site oficial da Europcar Brasil.",
-  },
+  ...DEFAULT_ROOT_METADATA,
   icons: {
     icon: [
       { url: "https://www.europcar.com/favicon.ico", sizes: "any" },
@@ -81,7 +61,7 @@ export default async function RootLayout({
   const gtmHeadScript = `(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src='https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);})(window,document,'script','dataLayer','${gtmId}');`;
 
   return (
-    <html lang="pt-BR">
+    <html lang="pt-BR" prefix="og: https://ogp.me/ns# fb: https://ogp.me/ns/fb#">
       <head>
         {shouldRenderGtm && (
           <>

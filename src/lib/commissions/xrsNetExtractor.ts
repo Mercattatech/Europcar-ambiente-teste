@@ -697,6 +697,8 @@ export function computeEuropcarPoaCommissionFromChargeLines(params: {
   const op = String(params.operationalStatus || '').trim().toUpperCase();
   const isCancelledOrNoShow =
     params.status === 'CANCELLED' ||
+    params.status === 'CANCELLED_GREENWAY' ||
+    params.status === 'ON_REQUEST_REJECTED' ||
     op === 'CC' ||
     op === 'CP' ||
     op === 'TD' ||
@@ -1030,6 +1032,105 @@ export function computeBasicRentalMarkupAndCommission(
   const cleanRate = Number.isFinite(Number(commissionRate)) && Number(commissionRate) >= 0 ? Number(commissionRate) : 0;
   const baseComissaoBrl = geraComissao && markupRealBrl !== null ? Math.max(0, round2(markupRealBrl)) : 0;
   const comissaoBrl = geraComissao && markupRealBrl !== null ? round2(baseComissaoBrl * (cleanRate / 100)) : 0;
+
+  return {
+    baseMarkupBrl: cleanBasicRental,
+    markupSetadoPercent,
+    markupRealBrl,
+    geraComissao,
+    baseComissaoBrl,
+    comissaoBrl,
+  };
+}
+
+export interface ClientDiffMarkupParams {
+  isPoa: boolean;
+  tipoPagamento: 'CREDIT_CARD' | 'PIX' | 'BALCAO' | 'PIX_PENDING';
+  status: string;
+  originalXrsBrl: number | null;
+  clientTotalBrl: number | null;
+  basicRentalBrl: number | null;
+  adminMarkupPercent: number | null;
+  commissionRate: number;
+}
+
+export interface ClientDiffMarkupResult {
+  baseMarkupBrl: number | null;
+  markupSetadoPercent: number | null;
+  markupRealBrl: number | null;
+  geraComissao: boolean;
+  baseComissaoBrl: number;
+  comissaoBrl: number;
+}
+
+/**
+ * Calcula o Markup Real como diferença exata (Valor c/ Markup Cliente − Valor Original NET XRS),
+ * mantendo POA com R$ 0,00 e calculando Comissão (% editável × Markup Real positivo) somente em ETO Cartão/PIX.
+ */
+export function computeClientDiffMarkupAndCommission(
+  params: ClientDiffMarkupParams
+): ClientDiffMarkupResult {
+  const {
+    isPoa,
+    tipoPagamento,
+    status,
+    originalXrsBrl,
+    clientTotalBrl,
+    basicRentalBrl,
+    adminMarkupPercent,
+    commissionRate,
+  } = params;
+
+  const cleanBasicRental =
+    basicRentalBrl !== null &&
+    basicRentalBrl !== undefined &&
+    Number.isFinite(Number(basicRentalBrl)) &&
+    Number(basicRentalBrl) >= 0
+      ? round2(Number(basicRentalBrl))
+      : null;
+
+  const markupSetadoPercent = isPoa
+    ? 0
+    : adminMarkupPercent !== null &&
+        adminMarkupPercent !== undefined &&
+        Number.isFinite(Number(adminMarkupPercent))
+      ? round2(Number(adminMarkupPercent))
+      : null;
+
+  const cleanOriginal =
+    originalXrsBrl !== null &&
+    originalXrsBrl !== undefined &&
+    Number.isFinite(Number(originalXrsBrl))
+      ? round2(Number(originalXrsBrl))
+      : null;
+
+  const cleanClient =
+    clientTotalBrl !== null &&
+    clientTotalBrl !== undefined &&
+    Number.isFinite(Number(clientTotalBrl))
+      ? round2(Number(clientTotalBrl))
+      : null;
+
+  let markupRealBrl: number | null = null;
+  if (isPoa) {
+    markupRealBrl = 0;
+  } else if (cleanClient !== null && cleanOriginal !== null) {
+    markupRealBrl = round2(cleanClient - cleanOriginal);
+  }
+
+  const geraComissao =
+    !isPoa &&
+    (tipoPagamento === 'CREDIT_CARD' || tipoPagamento === 'PIX') &&
+    status !== 'CANCELLED';
+
+  const cleanRate =
+    Number.isFinite(Number(commissionRate)) && Number(commissionRate) >= 0
+      ? Number(commissionRate)
+      : 0;
+  const baseComissaoBrl =
+    geraComissao && markupRealBrl !== null ? Math.max(0, round2(markupRealBrl)) : 0;
+  const comissaoBrl =
+    geraComissao && markupRealBrl !== null ? round2(baseComissaoBrl * (cleanRate / 100)) : 0;
 
   return {
     baseMarkupBrl: cleanBasicRental,

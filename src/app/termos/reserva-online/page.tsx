@@ -1,9 +1,12 @@
 import type { Metadata } from "next";
+import { buildPageMetadata } from "@/lib/seo/metadata";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = buildPageMetadata({
   title: "Termos e Condições de Reserva | Europcar Brasil",
-  description: "Regras aplicáveis às reservas de veículos realizadas no site europcar.com.br e na Central de Reservas da Europcar Brasil.",
-};
+  description:
+    "Regras aplicáveis às reservas de veículos realizadas no site europcar.com.br e na Central de Reservas da Europcar Brasil.",
+  path: "/termos/reserva-online",
+});
 
 export default function ReservaTermosPage() {
   return (

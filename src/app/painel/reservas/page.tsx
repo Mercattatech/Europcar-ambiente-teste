@@ -37,7 +37,7 @@ const STATUS_LABELS: Record<string, string> = {
    "CONFIRMED_NON_PREPAID": "Pagar no Balcão",
    "ON_REQUEST": "⏳ Sob Consulta",
    "ON_REQUEST_REJECTED": "❌ Recusada (OR)",
-   "CANCELLED": "Cancelada / Erro",
+   "CANCELLED": "Cancelada",
    "CANCELLED_GREENWAY": "Cancelada (Greenway)",
    "NO_SHOW": "No Show",
    "CHECKED_OUT": "Check-out Realizado",
@@ -2276,7 +2276,23 @@ export default function PainelReservas() {
                                     )}
                                  </div>
 
-                                 {metrics.isPrepaid ? (
+                                 {metrics.isCancelled ? (
+                                    <div className="text-[10px] text-red-400/80 font-semibold mt-0.5">
+                                       {metrics.paymentMethod === 'CREDIT'
+                                          ? '✕ Cancelada · Cartão'
+                                          : metrics.paymentMethod === 'PIX'
+                                          ? '✕ Cancelada · PIX'
+                                          : metrics.paymentMethod === 'VOUCHER'
+                                          ? '✕ Cancelada · Voucher'
+                                          : metrics.paymentMethod === 'BALCAO'
+                                          ? '✕ Cancelada · Balcão'
+                                          : '✕ Cancelada'}
+                                    </div>
+                                 ) : metrics.isPendingPix ? (
+                                    <div className="text-[10px] text-amber-400 font-semibold mt-0.5">
+                                       ⏳ PIX aguardando pagamento
+                                    </div>
+                                 ) : metrics.isPrepaid ? (
                                     metrics.counterDueBRL && metrics.counterDueBRL > 0.05 ? (
                                        <div className="mt-0.5 space-y-0.5">
                                           <div className="text-[10px] text-emerald-400 font-semibold leading-tight">

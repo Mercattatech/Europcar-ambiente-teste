@@ -4,6 +4,12 @@ export const SITE_CANONICAL_URL = (
   .trim()
   .replace(/\/+$/, '');
 
+export const FACEBOOK_APP_ID = (
+  process.env.FACEBOOK_APP_ID ||
+  process.env.NEXT_PUBLIC_FB_APP_ID ||
+  '24795114410148961'
+).trim();
+
 export const SEO_CANONICAL_REDIRECT_ENABLED =
   String(process.env.SEO_CANONICAL_REDIRECT_ENABLED || 'false').trim().toLowerCase() === 'true';
 

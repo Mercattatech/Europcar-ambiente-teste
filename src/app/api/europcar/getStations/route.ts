@@ -255,25 +255,30 @@ export async function GET(request: Request) {
     return true;
   });
 
-  // Helper to match term at the beginning of any word
-  const matchWordStart = (text: string, term: string): boolean => {
-    const escaped = normalize(term).replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-    const regex = new RegExp(`(^|[^\\p{L}\\p{N}]+)${escaped}`, 'ui');
-    return regex.test(normalize(text));
+  const escapeRegex = (s: string): string =>
+    s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // Apply text filter (precompila regex por termo para evitar recompilação por estação)
+  const searchTerms = [q, ...(SYNONYMS[q] || [])];
+  const termRegexes = searchTerms.map(
+    (term) => new RegExp(`(^|[^\\p{L}\\p{N}]+)${escapeRegex(normalize(term))}`, 'ui')
+  );
+
+  const matchWordStart = (text: string): boolean => {
+    const normalizedText = normalize(text);
+    return termRegexes.some((regex) => regex.test(normalizedText));
   };
 
-  // Apply text filter
-  const searchTerms = [q, ...(SYNONYMS[q] || [])];
   const filtered = uniqueStations.filter((s) => {
     const code = s.stationCode ?? s.code ?? '';
     const name = s.stationName ?? s.name ?? '';
     const city = s.cityName ?? s.city ?? '';
     const country = COUNTRY_NAMES[s.countryCode] ?? s.countryName ?? s.countryCode ?? '';
-    return searchTerms.some(term =>
-      matchWordStart(code, term) ||
-      matchWordStart(name, term) ||
-      matchWordStart(city, term) ||
-      matchWordStart(country, term)
+    return (
+      matchWordStart(code) ||
+      matchWordStart(name) ||
+      matchWordStart(city) ||
+      matchWordStart(country)
     );
   });
 

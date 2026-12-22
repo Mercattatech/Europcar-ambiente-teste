@@ -252,8 +252,8 @@ export default function PainelComissoesXrsPage() {
   const [debouncedSearch, setDebouncedSearch] = useState<string>("");
   const [exchangeRatesInfo, setExchangeRatesInfo] = useState<{
     source: string;
-    updatedAt: string;
-    ratesToBrl: Record<string, number | null>;
+    updatedAt: string | null;
+    ratesToBrl: Record<string, number | null> | null;
   } | null>(null);
   const [refreshingRates, setRefreshingRates] = useState<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -587,27 +587,15 @@ export default function PainelComissoesXrsPage() {
     return Math.round((base * (rateNum / 100) + Number.EPSILON) * 100) / 100;
   }, [totals, rateNum]);
 
-  const appendScreenFxParams = (params: URLSearchParams) => {
-    if (!exchangeRatesInfo?.ratesToBrl) return;
-    const pairs = Object.entries(exchangeRatesInfo.ratesToBrl)
-      .filter(([code, val]) => code !== "BRL" && typeof val === "number" && Number.isFinite(val) && val > 0)
-      .map(([code, val]) => `${code}:${Number(val)}`);
-    if (pairs.length > 0) {
-      params.set("fxRates", pairs.join(","));
-    }
-  };
-
   const exportCsv = () => {
     const params = buildFilterParams();
     params.set("commissionRate", String(rateNum));
-    appendScreenFxParams(params);
     params.set("export", "csv");
     window.location.href = `/api/admin/comissoes-xrs?${params.toString()}`;
   };
 
   const exportPoaCsv = () => {
     const params = buildFilterParams();
-    appendScreenFxParams(params);
     params.set("export", "csv_poa");
     window.location.href = `/api/admin/comissoes-xrs?${params.toString()}`;
   };
@@ -672,10 +660,10 @@ export default function PainelComissoesXrsPage() {
             </span>
           </div>
           <p className="text-sm text-gray-400 mt-1 max-w-4xl">
-            <strong className="text-gray-200">Base onde Markup Aplicou</strong> ={" "}
-            <code className="text-blue-300">Basic Rental (00001)</code> ·{" "}
+            <strong className="text-gray-200">Câmbio</strong> = sempre{" "}
+            <code className="text-emerald-300">Câmbio do XML XRS</code> (nunca câmbio atual) ·{" "}
             <strong className="text-gray-200">Markup Real</strong> ={" "}
-            <code className="text-emerald-300">Basic Rental × % Setado</code> (POA sempre R$ 0,00) ·{" "}
+            <code className="text-emerald-300">Valor c/ Markup (Cliente) − Valor Original (NET XRS)</code> (POA sempre R$ 0,00) ·{" "}
             <strong className="text-gray-200">Sua Comissão</strong> ={" "}
             <code className="text-amber-300">% editável × Markup Real</code> (somente ETO Cartão/PIX).
           </p>
@@ -769,45 +757,19 @@ export default function PainelComissoesXrsPage() {
         </div>
 
         <div className="pt-2 border-t border-gray-800/80 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-3 text-[11px] text-gray-300">
+          <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-gray-300">
             <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
-              Câmbio Atual (Ao Vivo)
+              Câmbio: XML da XRS
             </span>
-            {exchangeRatesInfo?.ratesToBrl ? (
-              <>
-                {(['EUR', 'USD', 'GBP', 'CHF', 'ZAR'] as const).map((code) => {
-                  const val = exchangeRatesInfo.ratesToBrl[code];
-                  if (!val) return null;
-                  return (
-                    <span key={code}>
-                      <span className="text-gray-400">{code}:</span>{" "}
-                      <strong className="text-white">R$ {Number(val).toFixed(4)}</strong>
-                    </span>
-                  );
-                })}
-                <span className="text-gray-500">
-                  Fonte: {exchangeRatesInfo.source} ·{" "}
-                  {exchangeRatesInfo.updatedAt
-                    ? new Date(exchangeRatesInfo.updatedAt).toLocaleTimeString("pt-BR", {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })
-                    : ""}
-                </span>
-              </>
-            ) : (
-              <span className="text-gray-500">Carregando cotações...</span>
-            )}
+            <span className="text-gray-400">
+              Fixo na emissão da reserva (nunca câmbio atual) — garante paridade entre NET, Balcão/TOL, Valor Cliente e Markup Real.
+            </span>
           </div>
-
-          <button
-            type="button"
-            onClick={() => fetchReport(true)}
-            disabled={loading || refreshingRates}
-            className="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 disabled:opacity-50 border border-gray-700 text-[11px] text-emerald-300 font-medium cursor-pointer"
-          >
-            {refreshingRates ? "Atualizando câmbio..." : "↻ Atualizar câmbio"}
-          </button>
+          {exchangeRatesInfo?.source && (
+            <span className="text-[10px] text-gray-500 font-mono">
+              Fonte: {exchangeRatesInfo.source}
+            </span>
+          )}
         </div>
       </div>
 
@@ -1025,7 +987,7 @@ export default function PainelComissoesXrsPage() {
           </div>
 
           <div className="bg-gray-900 border border-gray-800 rounded-xl p-4">
-            <div className="text-xs text-gray-400">Markup Real (Basic Rental × %)</div>
+            <div className="text-xs text-gray-400">Markup Real (Cliente − NET XRS)</div>
             <div className="text-xl font-bold text-emerald-400 mt-1">{fmtBrl(totals.totalMarkupRealBrl)}</div>
             <div className="text-[11px] text-emerald-300 mt-1">
               % médio: <strong>{fmtPct(totals.weightedMarkupPercent)}</strong>
@@ -1104,7 +1066,7 @@ export default function PainelComissoesXrsPage() {
                 <th className="py-3 px-3 text-right">Valor Original (NET XRS)</th>
                 <th className="py-3 px-3 text-right">Base onde Aplicou (Basic Rental)</th>
                 <th className="py-3 px-3 text-right">Valor c/ Markup (Cliente)</th>
-                <th className="py-3 px-3 text-right">Markup Real (Basic Rental × %)</th>
+                <th className="py-3 px-3 text-right">Markup Real (Cliente − NET)</th>
                 <th className="py-3 px-3 text-right">% Markup Setado</th>
                 <th className="py-3 px-3 text-right">Comissão ({rateNum}%)</th>
                 <th className="py-3 px-3 text-right text-cyan-300">Comissão Europcar POA (10%)</th>
@@ -1281,7 +1243,7 @@ export default function PainelComissoesXrsPage() {
                           )}
                         </td>
 
-                        {/* Markup Real (Basic Rental × % Setado) */}
+                        {/* Markup Real (Valor c/ Markup Cliente − Valor Original NET) */}
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           {r.isPoa ? (
                             <div>
@@ -1290,13 +1252,11 @@ export default function PainelComissoesXrsPage() {
                             </div>
                           ) : r.markupRealBrl !== null ? (
                             <div>
-                              <div className="font-bold text-emerald-300">
+                              <div className={`font-bold ${r.markupRealBrl < 0 ? "text-red-400" : "text-emerald-300"}`}>
                                 {fmtBrl(r.markupRealBrl)}
                               </div>
                               <div className="text-[10px] text-gray-500 mt-0.5">
-                                {r.adminMarkupPercent !== null
-                                  ? `${fmtPct(r.adminMarkupPercent)} × Basic Rental`
-                                  : "Basic Rental × %"}
+                                Cliente − NET XRS
                               </div>
                             </div>
                           ) : (
@@ -1386,15 +1346,10 @@ export default function PainelComissoesXrsPage() {
                         <td className="py-3 px-3 min-w-[220px]">
                           <div className="space-y-1 text-[11px] text-gray-300">
                             <div>
-                              Câmbio Atual:{" "}
-                              <strong className={r.exchangeRateIsLive ? "text-emerald-300" : "text-white"}>
-                                {r.exchangeRate !== null ? r.exchangeRate.toFixed(4) : "—"}
-                              </strong>
-                              {r.xmlExchangeRate && r.exchangeRateIsLive && Math.abs(r.xmlExchangeRate - (r.exchangeRate ?? 0)) > 0.0005 && (
-                                <span className="text-[10px] text-gray-500 ml-1" title="Câmbio original gravado no XML na data da emissão">
-                                  (XML {r.xmlExchangeRate.toFixed(4)})
-                                </span>
-                              )}{" "}
+                              Câmbio XML:{" "}
+                              <strong className="text-emerald-300">
+                                {r.exchangeRate !== null ? r.exchangeRate.toFixed(6) : "—"}
+                              </strong>{" "}
                               · Opc. O:{" "}
                               <strong className="text-amber-300">{fmtBrl(r.optionalTotalBrl)}</strong>
                             </div>
@@ -1489,12 +1444,9 @@ export default function PainelComissoesXrsPage() {
                                       </div>
                                     </div>
                                     <div className="bg-gray-950 rounded p-2">
-                                      <div className="text-gray-400">exchangeRate (XML / Atual)</div>
-                                      <div className="font-semibold text-gray-200">
-                                        {r.xmlExchangeRate ?? breakdown.quoteRaw?.exchangeRate ?? "—"} →{" "}
-                                        <span className="text-emerald-300">
-                                          {r.exchangeRate !== null ? r.exchangeRate.toFixed(4) : "—"}
-                                        </span>
+                                      <div className="text-gray-400">exchangeRate (XML)</div>
+                                      <div className="font-semibold text-emerald-300">
+                                        {r.xmlExchangeRate ?? breakdown.quoteRaw?.exchangeRate ?? "—"}
                                       </div>
                                     </div>
                                     <div className="bg-gray-950 rounded p-2">
@@ -1514,15 +1466,7 @@ export default function PainelComissoesXrsPage() {
                                       <div className="text-[11px] text-gray-500">Sem payerList no XML.</div>
                                     ) : (
                                       <div className="space-y-1">
-                                        {breakdown.payers.map((p, idx) => {
-                                          const liveDueBrl =
-                                            r.exchangeRateIsLive &&
-                                            r.exchangeRate &&
-                                            r.netCurrency &&
-                                            r.netCurrency !== "BRL"
-                                              ? Math.round((p.dueLocal * r.exchangeRate + Number.EPSILON) * 100) / 100
-                                              : p.dueBrl;
-                                          return (
+                                        {breakdown.payers.map((p, idx) => (
                                             <div
                                               key={idx}
                                               className="flex items-center justify-between bg-gray-950 rounded px-2.5 py-1.5 text-[11px]"
@@ -1533,11 +1477,10 @@ export default function PainelComissoesXrsPage() {
                                                   : `Balcão Condutor (${p.dvrName || "Driver"})`}
                                               </span>
                                               <span className="font-semibold text-white">
-                                                {fmtMoney(p.dueLocal, r.netCurrency)} | {fmtBrl(liveDueBrl)}
+                                                {fmtMoney(p.dueLocal, r.netCurrency)} | {fmtBrl(p.dueBrl)}
                                               </span>
                                             </div>
-                                          );
-                                        })}
+                                        ))}
                                       </div>
                                     )}
                                   </div>
@@ -1557,13 +1500,7 @@ export default function PainelComissoesXrsPage() {
                                           r.isPoa &&
                                           (String(cl.chrgTy || "").trim() === "00001" ||
                                             /^basic\s+rental$/i.test(String(cl.chrgTyDesc || "").trim()));
-                                        const clLiveBrl =
-                                          r.exchangeRateIsLive &&
-                                          r.exchangeRate &&
-                                          r.netCurrency &&
-                                          r.netCurrency !== "BRL"
-                                            ? Math.round((cl.price * r.exchangeRate + Number.EPSILON) * 100) / 100
-                                            : cl.priceInBookingCurrency;
+                                        const clXmlBrl = cl.priceInBookingCurrency;
                                         return (
                                           <div
                                             key={idx}
@@ -1595,7 +1532,7 @@ export default function PainelComissoesXrsPage() {
                                               )}
                                             </div>
                                             <div className="text-right whitespace-nowrap font-mono">
-                                              {fmtMoney(cl.price, r.netCurrency)} · {fmtBrl(clLiveBrl)}
+                                              {fmtMoney(cl.price, r.netCurrency)} · {fmtBrl(clXmlBrl)}
                                             </div>
                                           </div>
                                         );

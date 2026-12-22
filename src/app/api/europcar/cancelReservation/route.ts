@@ -80,7 +80,7 @@ export async function POST(request: Request) {
         try {
           const localRes = await prisma.localReservation.update({
             where: { resNumber },
-            data: { status: 'CANCELLED' }
+            data: { status: 'CANCELLED', operationalStatus: 'CC' }
           });
           voidCieloPaymentForLocalReservation(localRes.id).catch(() => {});
           recordReservationEvent({
@@ -193,7 +193,7 @@ export async function POST(request: Request) {
       try {
         const localRes = await prisma.localReservation.update({
           where: { resNumber },
-          data: { status: 'CANCELLED' }
+          data: { status: 'CANCELLED', operationalStatus: 'CC' }
         });
         voidCieloPaymentForLocalReservation(localRes.id).catch(() => {});
         recordReservationEvent({
