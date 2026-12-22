@@ -174,8 +174,11 @@ export function computeReservationMetrics(res: any, parsedCustomerData?: any): P
   const isCreditCard = paymentMethod === 'CREDIT' && !isCancelled;
   const isCounter = paymentMethod === 'BALCAO' && !isCancelled;
   const isVoucher = paymentMethod === 'VOUCHER' && !isCancelled;
-  // Se for balcão (pagamento na retirada), NUNCA é pré-pago
-  const isPrepaid = paymentMethod !== 'BALCAO' && (isPixPaid || isCreditCard || (hasOnlinePayment && !isCancelled));
+  // Se for balcão (pagamento na retirada), NUNCA é pré-pago.
+  // Preserva isPrepaid mesmo quando cancelada para não classificar cartão/PIX/voucher cancelados como "a pagar no balcão".
+  const isPrepaid =
+    paymentMethod !== 'BALCAO' &&
+    (paymentMethod === 'CREDIT' || paymentMethod === 'PIX' || paymentMethod === 'VOUCHER' || hasOnlinePayment);
 
   // Cobranças específicas de balcão (Aeroporto, acessórios, extras)
   const AIRPORT_CODES = ['APF','APT','AIRPORTFEE','APS','ASF','APF2','APTF','STF'];

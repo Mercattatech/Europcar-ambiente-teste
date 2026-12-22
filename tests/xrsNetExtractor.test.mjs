@@ -874,3 +874,28 @@ test('computeClientDiffMarkupAndCommission usa Markup Real = Valor Cliente - Val
   assert.equal(neg.baseComissaoBrl, 0);
   assert.equal(neg.comissaoBrl, 0);
 });
+
+test('computeEuropcarPoaCommissionFromChargeLines exclui CANCELLED_GREENWAY e ON_REQUEST_REJECTED', () => {
+  const chargeLines = [
+    {
+      chrgTy: '00001',
+      chrgTyDesc: 'Basic Rental',
+      price: 100,
+      priceInBookingCurrency: 600,
+    },
+  ];
+
+  for (const status of ['CANCELLED_GREENWAY', 'ON_REQUEST_REJECTED']) {
+    const res = computeEuropcarPoaCommissionFromChargeLines({
+      isPoa: true,
+      status,
+      operationalStatus: 'S',
+      chargeLines,
+      exchangeRate: 6,
+      currency: 'EUR',
+      useLiveExchangeRate: false,
+    });
+    assert.equal(res.eligibleForCommission, false, `status ${status} não deve ser elegível`);
+    assert.equal(res.europcarPoaCommissionBrl, 0, `status ${status} deve ter comissão 0`);
+  }
+});

@@ -697,6 +697,8 @@ export function computeEuropcarPoaCommissionFromChargeLines(params: {
   const op = String(params.operationalStatus || '').trim().toUpperCase();
   const isCancelledOrNoShow =
     params.status === 'CANCELLED' ||
+    params.status === 'CANCELLED_GREENWAY' ||
+    params.status === 'ON_REQUEST_REJECTED' ||
     op === 'CC' ||
     op === 'CP' ||
     op === 'TD' ||

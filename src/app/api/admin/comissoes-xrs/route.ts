@@ -887,6 +887,8 @@ export async function GET(request: Request) {
 
       const isCancelledOrNoShow =
         p.status === 'CANCELLED' ||
+        p.status === 'CANCELLED_GREENWAY' ||
+        p.status === 'ON_REQUEST_REJECTED' ||
         p.operationalStatus === 'CC' ||
         p.operationalStatus === 'CP' ||
         p.operationalStatus === 'TD' ||
@@ -957,7 +959,7 @@ export async function GET(request: Request) {
         customerEmail: p.customerEmail,
         tipoPagamento: p.tipoPagamento,
         geraComissao: diffCalc.geraComissao,
-        cieloPaidBrl: p.cieloPaidBrl,
+        cieloPaidBrl: p.isPoa ? 0 : p.cieloPaidBrl,
         searchHaystack: p.searchHaystack,
         // Valores originais XRS e auditoria do Markup Real
         hasNet: audit.hasNet,
@@ -1019,14 +1021,23 @@ export async function GET(request: Request) {
       if (checkoutFilter === 'CHECKED_OUT' && !r.checkedOut) return false;
       if (checkoutFilter === 'NOT_CHECKED_OUT' && r.checkedOut) return false;
 
+      const isRowCancelled =
+        r.status === 'CANCELLED' ||
+        r.status === 'CANCELLED_GREENWAY' ||
+        r.status === 'ON_REQUEST_REJECTED' ||
+        r.operationalStatus === 'CC' ||
+        r.operationalStatus === 'CP' ||
+        r.operationalStatus === 'TD';
+
       if (statusFilter === 'NOT_CANCELLED') {
-        if (r.status === 'CANCELLED' || r.operationalStatus === 'CC' || r.operationalStatus === 'CP') return false;
+        if (isRowCancelled) return false;
+        if (r.status === 'PENDING_PIX' && paymentFilter !== 'PIX_PENDING') return false;
       } else if (statusFilter === 'CONFIRMED') {
         if (!['CONFIRMED', 'CONFIRMED_PREPAID', 'CONFIRMED_NON_PREPAID'].includes(r.status)) return false;
       } else if (statusFilter === 'ON_REQUEST') {
         if (r.status !== 'ON_REQUEST' && r.operationalStatus !== 'R') return false;
       } else if (statusFilter === 'CANCELLED') {
-        if (r.status !== 'CANCELLED' && r.operationalStatus !== 'CC' && r.operationalStatus !== 'CP') return false;
+        if (!isRowCancelled) return false;
       } else if (statusFilter === 'PENDING_PIX') {
         if (r.status !== 'PENDING_PIX') return false;
       } else if (OP_CODES.has(statusFilter)) {
@@ -1107,10 +1118,11 @@ export async function GET(request: Request) {
 
       if (r.clientTotalBrl !== null) totalClientBrl += r.clientTotalBrl;
       totalComissaoBrl += r.comissaoBrl || 0;
-      totalCieloPaidBrl += r.cieloPaidBrl || 0;
+      if (!r.isPoa) totalCieloPaidBrl += r.cieloPaidBrl || 0;
       totalCouponDiscountBrl += r.couponDiscountBrl || 0;
       if (r.onlineDueBrl != null) totalOnlineXrsBrl += r.onlineDueBrl;
-      if (r.counterDueBrl != null) totalCounterXrsBrl += r.counterDueBrl;
+      const rowCounterBrl = r.isPoa ? (r.clientTotalBrl ?? r.counterDueBrl ?? 0) : (r.counterDueBrl ?? 0);
+      totalCounterXrsBrl += rowCounterBrl;
       if (r.checkedOut) checkedOutCount += 1;
     }
 
