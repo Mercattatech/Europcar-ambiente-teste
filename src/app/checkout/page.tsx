@@ -2837,28 +2837,28 @@ export default function CheckoutPage() {
                       </div>
                     )}
                     {/* ── 1. PAGAR ONLINE ── */}
-                    <div className="bg-white border-2 border-emerald-500/30 rounded-xl p-4 shadow-2xs">
-                      <div className="flex items-start justify-between gap-2 mb-1">
-                        <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
-                          <span className="text-base">💳</span>
-                          <span className="text-xs font-black uppercase tracking-wider text-emerald-950 whitespace-nowrap">
-                            PAGAR ONLINE:
-                          </span>
-                        </div>
-                        <div className="text-right shrink-0">
-                          <span className="text-base sm:text-lg font-black text-gray-900 whitespace-nowrap block">
-                            {fmtBRL(onlineAmountBRL)}
-                          </span>
-                          {hasLocal && (
-                            <span className="text-xs font-semibold text-gray-500 whitespace-nowrap block mt-0.5">
-                              (Aprox. {fmtLocal(onlineLocal)})
+                    {!isBalcaoOnly && (
+                      <div className="bg-white border-2 border-emerald-500/30 rounded-xl p-4 shadow-2xs">
+                        <div className="flex items-start justify-between gap-2 mb-1">
+                          <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                            <span className="text-base">💳</span>
+                            <span className="text-xs font-black uppercase tracking-wider text-emerald-950 whitespace-nowrap">
+                              PAGAR ONLINE:
                             </span>
-                          )}
+                          </div>
+                          <div className="text-right shrink-0">
+                            <span className="text-base sm:text-lg font-black text-gray-900 whitespace-nowrap block">
+                              {fmtBRL(onlineAmountBRL)}
+                            </span>
+                            {hasLocal && (
+                              <span className="text-xs font-semibold text-gray-500 whitespace-nowrap block mt-0.5">
+                                (Aprox. {fmtLocal(onlineLocal)})
+                              </span>
+                            )}
+                          </div>
                         </div>
-                      </div>
 
-                      {/* Itens inclusos no online */}
-                      {!isBalcaoOnly ? (
+                        {/* Itens inclusos no online */}
                         <div className="mt-3 pt-2.5 border-t border-emerald-100 space-y-1.5 text-xs text-gray-700">
                           <div className="flex items-start gap-1.5 min-w-0">
                             <span className="text-gray-400 font-bold">-</span>
@@ -2880,13 +2880,8 @@ export default function CheckoutPage() {
                             </div>
                           )}
                         </div>
-                      ) : (
-                        <div className="mt-2 text-xs text-gray-500 flex items-center gap-1.5">
-                          <span className="text-gray-400 font-bold">-</span>
-                          <span>Reserva confirmada sem cobrança antecipada</span>
-                        </div>
-                      )}
-                    </div>
+                      </div>
+                    )}
 
                     {/* ── 2. PAGAR NA RETIRADA ── */}
                     <div className="bg-white border-2 border-amber-300/80 rounded-xl p-4 shadow-2xs">
