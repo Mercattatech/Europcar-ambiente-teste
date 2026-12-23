@@ -7,33 +7,40 @@ import {
   MOVIMENTACOES_MCP_TOOL_NAMES,
   executeMovimentacoesMcpTool,
 } from '@/lib/mcp/movimentacoesTools';
+import { invalidateAllComissoesCaches } from '@/lib/commissions/commissionsCache';
+import {
+  ALL_MARGIN_CONTENT_BLOCK_KEYS,
+  CORPORATE_COUNTRY_CODES,
+  CORPORATE_SCOPE,
+  buildMarginApiPayload,
+  getMarginStorageKeys,
+} from '@/lib/europcar/etoMarginConfig';
 
 export interface AdminToolContext {
   actorEmail: string;
   tokenName: string;
 }
 
-const MARGIN_KEY = 'eto_margin_percent';
-const ZERO_MARGIN_KEY = 'eto_zero_excess_margin_percent';
 const NOT_SOLD = ['PENDING_PIX', 'CANCELLED', 'CANCELLED_GREENWAY', 'ON_REQUEST_REJECTED'];
 
 /** Ferramentas administrativas adicionais do MCP (além do catálogo original em aiTools.ts). */
 export const ADMIN_TOOLS_DEFINITIONS: AIToolDefinition[] = [
   {
     name: 'consultar_markup',
-    description: 'Mostra o percentual de markup (margem ETO) aplicado às tarifas "Pagar agora" — o mesmo de /painel/margem: global, Portugal (PT) e Itália (IT), com e sem Franquia Zero.',
+    description: 'Mostra o percentual de markup (margem ETO) aplicado às tarifas "Pagar agora" — o mesmo de /painel/margem: Mundo/Franquias (GLOBAL), Corporativos (CORPORATE) e exceções individuais dos 9 países corporativos (PT, IT, ES, FR, GB, IE, BE, AU, DE).',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'alterar_markup',
-    description: 'Altera o percentual de markup (margem ETO) do painel /painel/margem. Use pais=GLOBAL para todos os destinos, ou PT / IT para um país específico. Para um país voltar a seguir o global, envie usarGlobal=true. Afeta imediatamente os preços exibidos no site.',
+    description: 'Altera o percentual de markup (margem ETO) do painel /painel/margem. Use pais=GLOBAL para Mundo/Franquias, pais=CORPORATE para os 9 países corporativos, ou um dos códigos corporativos (PT, IT, ES, FR, GB, IE, BE, AU, DE) para exceção individual. Envie usarGlobal=true (ou usarPadrao=true) para remover a personalização e voltar a herdar do nível superior.',
     inputSchema: {
       type: 'object',
       properties: {
-        pais: { type: 'string', enum: ['GLOBAL', 'PT', 'IT'], description: 'Escopo do markup (padrão GLOBAL).' },
+        pais: { type: 'string', enum: ['GLOBAL', CORPORATE_SCOPE, ...CORPORATE_COUNTRY_CODES], description: 'Escopo do markup (padrão GLOBAL).' },
         percentual: { type: 'number', description: 'Novo markup em % para tarifas com franquia (ex.: 12 = 12%). Entre 0 e 100.' },
         percentualFranquiaZero: { type: 'number', description: 'Novo markup em % para tarifas Franquia Zero. Entre 0 e 100.' },
-        usarGlobal: { type: 'boolean', description: 'Somente para PT/IT: remove a personalização e volta a usar o markup global.' },
+        usarGlobal: { type: 'boolean', description: 'Remove a personalização do escopo (CORPORATE volta a seguir GLOBAL; país corporativo volta a seguir CORPORATE/GLOBAL).' },
+        usarPadrao: { type: 'boolean', description: 'Alias de usarGlobal: remove a personalização e volta a herdar do nível superior.' },
       },
     },
   },
@@ -234,29 +241,27 @@ async function summarizeRanges(hoje: Date, amanha: Date, ontem: Date, mesInicio:
 }
 
 async function readMarkup() {
-  const keys = [MARGIN_KEY, ZERO_MARGIN_KEY, `${MARGIN_KEY}_PT`, `${ZERO_MARGIN_KEY}_PT`, `${MARGIN_KEY}_IT`, `${ZERO_MARGIN_KEY}_IT`];
-  const blocks = await prisma.contentBlock.findMany({ where: { key: { in: keys } } });
+  const blocks = await prisma.contentBlock.findMany({ where: { key: { in: ALL_MARGIN_CONTENT_BLOCK_KEYS } } });
   const map = new Map(blocks.map((b) => [b.key, b.value_ptBR]));
-  const num = (k: string): number | null => {
-    if (!map.has(k)) return null;
-    const v = parseFloat(map.get(k) || '');
-    return isNaN(v) || v < 0 ? null : v;
-  };
-  const g = num(MARGIN_KEY) ?? 0;
-  const gz = num(ZERO_MARGIN_KEY) ?? g;
-  const country = (c: 'PT' | 'IT') => {
-    const p = num(`${MARGIN_KEY}_${c}`);
-    const z = num(`${ZERO_MARGIN_KEY}_${c}`);
-    return {
-      percentual: p ?? g,
-      percentualFranquiaZero: z ?? gz,
-      personalizado: p !== null || z !== null,
+  const payload = buildMarginApiPayload(map);
+  const countries: Record<string, { percentual: number; percentualFranquiaZero: number; personalizado: boolean; herdadoDe: string }> = {};
+  for (const code of CORPORATE_COUNTRY_CODES) {
+    const entry = payload.countries[code];
+    countries[code] = {
+      percentual: entry.percent,
+      percentualFranquiaZero: entry.zeroExcessPercent,
+      personalizado: entry.custom,
+      herdadoDe: entry.inheritedFrom,
     };
-  };
+  }
   return {
-    GLOBAL: { percentual: g, percentualFranquiaZero: gz },
-    PT: country('PT'),
-    IT: country('IT'),
+    GLOBAL: { percentual: payload.global.percent, percentualFranquiaZero: payload.global.zeroExcessPercent },
+    CORPORATE: {
+      percentual: payload.corporate.percent,
+      percentualFranquiaZero: payload.corporate.zeroExcessPercent,
+      personalizado: payload.corporate.custom,
+    },
+    ...countries,
   };
 }
 
@@ -273,44 +278,51 @@ export async function executeAdminTool(name: string, args: Record<string, any>, 
   }
   switch (name) {
     case 'consultar_markup': {
-      return { markup: await readMarkup(), observacao: 'Valores em %. Países sem personalização seguem o GLOBAL.' };
+      return {
+        markup: await readMarkup(),
+        observacao: 'Valores em %. Os 9 países corporativos (PT, IT, ES, FR, GB, IE, BE, AU, DE) herdam CORPORATE (ou GLOBAL se não houver padrão corporativo). Demais países (franquias) seguem GLOBAL.',
+      };
     }
 
     case 'alterar_markup': {
-      const pais = String(args.pais || 'GLOBAL').toUpperCase();
-      if (!['GLOBAL', 'PT', 'IT'].includes(pais)) throw new Error('pais deve ser GLOBAL, PT ou IT.');
-      const suffix = pais === 'GLOBAL' ? '' : `_${pais}`;
+      const resolvedKeys = getMarginStorageKeys(args.pais || 'GLOBAL');
+      if (!resolvedKeys) {
+        throw new Error(`pais deve ser GLOBAL, ${CORPORATE_SCOPE} ou um dos países corporativos: ${CORPORATE_COUNTRY_CODES.join(', ')}.`);
+      }
+      const { scope, marginKey, zeroMarginKey } = resolvedKeys;
       const antes = await readMarkup();
+      const shouldReset = args.usarGlobal === true || args.usarPadrao === true;
 
-      if (args.usarGlobal === true) {
-        if (pais === 'GLOBAL') throw new Error('usarGlobal só pode ser usado com PT ou IT.');
-        await prisma.contentBlock.deleteMany({ where: { key: { in: [`${MARGIN_KEY}${suffix}`, `${ZERO_MARGIN_KEY}${suffix}`] } } });
+      if (shouldReset) {
+        if (scope === 'GLOBAL') throw new Error('usarGlobal/usarPadrao não pode ser usado com GLOBAL.');
+        await prisma.contentBlock.deleteMany({ where: { key: { in: [marginKey, zeroMarginKey] } } });
       } else {
         const p = pct(args.percentual, 'percentual');
         const z = pct(args.percentualFranquiaZero, 'percentualFranquiaZero');
         if (p === undefined && z === undefined) throw new Error('Informe percentual e/ou percentualFranquiaZero.');
         if (p !== undefined) {
           await prisma.contentBlock.upsert({
-            where: { key: `${MARGIN_KEY}${suffix}` },
+            where: { key: marginKey },
             update: { value_ptBR: String(p) },
-            create: { key: `${MARGIN_KEY}${suffix}`, value_ptBR: String(p) },
+            create: { key: marginKey, value_ptBR: String(p) },
           });
         }
         if (z !== undefined) {
           await prisma.contentBlock.upsert({
-            where: { key: `${ZERO_MARGIN_KEY}${suffix}` },
+            where: { key: zeroMarginKey },
             update: { value_ptBR: String(z) },
-            create: { key: `${ZERO_MARGIN_KEY}${suffix}`, value_ptBR: String(z) },
+            create: { key: zeroMarginKey, value_ptBR: String(z) },
           });
         }
       }
+      invalidateAllComissoesCaches();
       const depois = await readMarkup();
       return {
         sucesso: true,
-        escopo: pais,
+        escopo: scope,
         alteradoPor: `${ctx.actorEmail} (token MCP "${ctx.tokenName}")`,
-        antes: antes[pais as 'GLOBAL' | 'PT' | 'IT'],
-        depois: depois[pais as 'GLOBAL' | 'PT' | 'IT'],
+        antes: (antes as Record<string, any>)[scope],
+        depois: (depois as Record<string, any>)[scope],
       };
     }
 

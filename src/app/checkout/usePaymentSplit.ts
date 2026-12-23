@@ -18,6 +18,7 @@ import { useEffect, useRef, useState } from "react";
 import { computePaymentSplit, type PaymentSplit } from "@/lib/europcar/paymentSplit";
 import { isZeroExcessBooking } from "@/lib/europcar/protectionSummary";
 import { buildCheckoutTariffSwitch } from "@/lib/europcar/tariffComparison";
+import { inferMarginCountryFromStation, normalizeMarginCountry } from "@/lib/europcar/etoMarginConfig";
 
 // Mesma lista de códigos de proteção usada em api/reservas e bookXRS
 const INSURANCE_CODES = ['TPL', 'LDW', 'CDW', 'THW', 'SCDW', 'SPCDW', 'STHW', 'SPTHW', 'MEDIUM', 'PREMIUM', 'PREMPRE', 'PREMUP', 'RSA', 'APP', 'PAI', 'PEP', 'SLDW', 'WWI', 'SPAI', 'INTERIOR', 'PREMPLUS'];
@@ -28,7 +29,10 @@ async function readMarkupPercent(booking: any): Promise<number> {
   const fromBooking = Number(booking?.etoMarginPercent);
   if (Number.isFinite(fromBooking)) return fromBooking;
   try {
-    const country = booking?.stationCountry ? `?country=${encodeURIComponent(booking.stationCountry)}` : '';
+    const detectedCountry =
+      normalizeMarginCountry(booking?.stationCountry) ||
+      inferMarginCountryFromStation(booking?.pickupStation);
+    const country = detectedCountry ? `?country=${encodeURIComponent(detectedCountry)}` : '';
     const r = await fetch(`/api/admin/margin${country}`, { cache: "no-store" });
     const d = await r.json();
     if (r.ok && typeof d?.percent === "number") return d.percent;

@@ -23,6 +23,10 @@ import {
   ETO_CID_INTERNACIONAL,
 } from '@/lib/europcar/xrsClient';
 import { isValidXRSDate, isValidXRSTime } from '@/lib/europcar/validate';
+import {
+  ALL_MARGIN_CONTENT_BLOCK_KEYS,
+  resolveEtoMarginFromMap,
+} from '@/lib/europcar/etoMarginConfig';
 import { escapeXml } from '@/lib/europcar/xmlEscape';
 import { calculateRentalDays, isBrazilStationOrCountry } from '@/lib/europcar/rentalDuration';
 
@@ -78,23 +82,16 @@ const fmtTimeBR = (t: string) => `${t.slice(0, 2)}:${t.slice(2, 4)}`;
 
 async function readMarkupPercent(country?: string): Promise<{ percent: number; zeroExcessPercent: number; failed: boolean }> {
   try {
-    const c = (country || '').toUpperCase().trim();
-    if (c === 'PT' || c === 'IT') {
-      const cfgC = await prisma.contentBlock.findUnique({ where: { key: `eto_margin_percent_${c}` } });
-      const pC = cfgC?.value_ptBR ? parseFloat(cfgC.value_ptBR) : NaN;
-      const zC = await prisma.contentBlock.findUnique({ where: { key: `eto_zero_excess_margin_percent_${c}` } });
-      const zpC = zC?.value_ptBR ? parseFloat(zC.value_ptBR) : NaN;
-      if (!isNaN(pC) && pC >= 0) {
-        return { percent: pC, zeroExcessPercent: !isNaN(zpC) && zpC >= 0 ? zpC : pC, failed: false };
-      }
-    }
-    const cfg = await prisma.contentBlock.findUnique({ where: { key: 'eto_margin_percent' } });
-    const p = parseFloat(cfg?.value_ptBR || '0');
-    const percent = isNaN(p) || p < 0 ? 0 : p;
-    // Proteção Premium (CID 56935495): markup próprio; sem valor salvo usa o geral
-    const z = await prisma.contentBlock.findUnique({ where: { key: 'eto_zero_excess_margin_percent' } });
-    const zp = z?.value_ptBR ? parseFloat(z.value_ptBR) : NaN;
-    return { percent, zeroExcessPercent: isNaN(zp) || zp < 0 ? percent : zp, failed: false };
+    const blocks = await prisma.contentBlock.findMany({
+      where: { key: { in: ALL_MARGIN_CONTENT_BLOCK_KEYS } },
+    });
+    const blockMap = new Map(blocks.map((b) => [b.key, b.value_ptBR]));
+    const resolved = resolveEtoMarginFromMap(blockMap, country);
+    return {
+      percent: resolved.percent,
+      zeroExcessPercent: resolved.zeroExcessPercent,
+      failed: false,
+    };
   } catch {
     // mesmo comportamento de /api/admin/margin quando o banco está fora (markup 0), mas sinalizado
     return { percent: 0, zeroExcessPercent: 0, failed: true };

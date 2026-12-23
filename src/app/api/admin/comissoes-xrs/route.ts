@@ -24,6 +24,10 @@ import {
   round2,
   type XrsQuoteBreakdown,
 } from '@/lib/commissions/xrsNetExtractor';
+import {
+  ALL_MARGIN_CONTENT_BLOCK_KEYS,
+  resolveEtoMarginFromMap,
+} from '@/lib/europcar/etoMarginConfig';
 
 export const dynamic = 'force-dynamic';
 
@@ -734,12 +738,7 @@ export async function GET(request: Request) {
 
     const MARGIN_CONFIG_KEYS = [
       'COMMISSION_RATE',
-      'eto_margin_percent',
-      'eto_zero_excess_margin_percent',
-      'eto_margin_percent_PT',
-      'eto_margin_percent_IT',
-      'eto_zero_excess_margin_percent_PT',
-      'eto_zero_excess_margin_percent_IT',
+      ...ALL_MARGIN_CONTENT_BLOCK_KEYS,
     ];
 
     const cachedCouponMap = getCachedCouponMap();
@@ -776,19 +775,11 @@ export async function GET(request: Request) {
     const parsedRateOverride = rawRateOverride !== null ? parseFloat(rawRateOverride.replace(',', '.')) : NaN;
     const rate = Number.isFinite(parsedRateOverride) && parsedRateOverride >= 0 ? parsedRateOverride : savedRate;
 
+    const hasAnyEtoMarginKey = ALL_MARGIN_CONTENT_BLOCK_KEYS.some((k) => cfgMap.has(k));
     const resolveFallbackAdminMarkup = (isZeroExcessFlag: boolean, country: string | null): number | null => {
-      const c = (country || '').toUpperCase().trim();
-      if (c === 'PT' || c === 'IT') {
-        const ck = isZeroExcessFlag ? `eto_zero_excess_margin_percent_${c}` : `eto_margin_percent_${c}`;
-        if (cfgMap.has(ck)) return cfgMap.get(ck)!;
-      }
-      if (isZeroExcessFlag && cfgMap.has('eto_zero_excess_margin_percent')) {
-        return cfgMap.get('eto_zero_excess_margin_percent')!;
-      }
-      if (cfgMap.has('eto_margin_percent')) {
-        return cfgMap.get('eto_margin_percent')!;
-      }
-      return null;
+      if (!hasAnyEtoMarginKey) return null;
+      const resolved = resolveEtoMarginFromMap(cfgMap, country);
+      return isZeroExcessFlag ? resolved.zeroExcessPercent : resolved.percent;
     };
     let couponByRes = cachedCouponMap;
     if (!couponByRes) {

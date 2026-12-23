@@ -3,6 +3,7 @@
 import ProtectionPackages, { type ProtectionCardData } from '@/components/checkout/ProtectionPackages';
 import { buildProtectionPackages, packageMemberCodes, sanitizeMatrix, DEFAULT_PACKAGE_MATRIX, type PackageMatrix } from '@/lib/europcar/protectionPackages';
 import { compareVehicleTariffs, type PoaOfferSnapshot, type PoaPremiumInsurance, type EtoOfferSnapshot, type EtoZeroExcessOfferSnapshot } from '@/lib/europcar/tariffComparison';
+import { inferMarginCountryFromStation, normalizeMarginCountry } from '@/lib/europcar/etoMarginConfig';
 import Link from "next/link";
 import { useState, useMemo, useEffect, useCallback, useRef, Suspense } from "react";
 import { useSession, signOut } from "next-auth/react";
@@ -1596,18 +1597,12 @@ function VehiclesContent() {
       .catch(() => {});
   }, []);
 
-  // Load ETO margin from admin panel
+  // Load ETO margin from admin panel (Mundo / Corporativos / exceção individual opcional)
   useEffect(() => {
     let cancelled = false;
-    const sUpper = (pickupStation || '').toUpperCase();
-    const cUpper = (stationCountry || '').toUpperCase();
-    const PT_PREFIXES = ['LIS', 'OPO', 'FAO', 'FNC', 'PXO', 'PDL', 'HOR', 'SMA', 'TER'];
-    const IT_PREFIXES = ['FCO', 'CIA', 'MXP', 'LIN', 'BGY', 'VCE', 'TSF', 'BLQ', 'FLR', 'PSA', 'NAP', 'PMO', 'CTA', 'VRN', 'CAG'];
-    let detectedCountry = cUpper;
-    if (!detectedCountry) {
-      if (PT_PREFIXES.some(p => sUpper.startsWith(p))) detectedCountry = 'PT';
-      else if (IT_PREFIXES.some(p => sUpper.startsWith(p))) detectedCountry = 'IT';
-    }
+    const detectedCountry =
+      normalizeMarginCountry(stationCountry || pickupStationInfo?.countryCode || pickupStationInfo?.country) ||
+      inferMarginCountryFromStation(pickupStation);
 
     const load = async (attempt: number) => {
       try {
@@ -1622,7 +1617,7 @@ function VehiclesContent() {
     };
     load(0);
     return () => { cancelled = true; };
-  }, [pickupStation, stationCountry]);
+  }, [pickupStation, stationCountry, pickupStationInfo?.countryCode, pickupStationInfo?.country]);
 
   // Lê a chave Proteções/Extras do painel sempre que o cliente chega à etapa 3 (sem cache)
   useEffect(() => {
